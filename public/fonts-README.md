@@ -40,3 +40,11 @@ Windows pdfium 复现）。西文必须走 standard-14 的 Times-Roman + WinAnsi
 `node scripts/pdf-render-regression.mjs`：Node 侧驱动 renderReport 生成 PDF
 → pdf.js（cMaps）逐页文本提取断言关键内容。Node 无系统字体，PNG 渲染的
 字形为空属预期；字形级验证在真实查看器（Windows pdfium / macOS Preview）做。
+
+`node scripts/word-report-example.mjs`（Word 导出，2026-11-20 起同族回归）：
+同一份测试数据（scripts/report-example-data.mjs，复刻样稿文案）驱动
+renderReportDocx 生成 docx → OOXML 结构断言（字体四槽位/版面/页码字段/表头
+重复/图片 media）→ **vm 无 Buffer 沙箱重打包**（浏览器路径防回归：Packer
+必须用 toBlob，图片 bytes 不得过 Buffer.from）→ 真 Word 16 COM 打开转 PDF
+→ pdf.js 渲染 PNG + 文本断言。附 `scripts/.wrangler/test/diff-blue.mjs` 思路：
+解析 PDF 颜色流可逐字比对 Word/PDF 两版的 ** 标记着色分布。

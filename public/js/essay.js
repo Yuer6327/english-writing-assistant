@@ -8,7 +8,7 @@ import {
   api, toast, getSession, loginHref, escapeHtml, renderBold, formatBeijingTime, countWords,
   compressImageFile, gradeFor, refreshBalancePill,
 } from './api.js?v=20261101g';
-import { exportReportPdf } from './export.js?v=20261116a';
+import { exportReportPdf, exportReportDocx } from './export.js?v=20261120a';
 
 let generation = 0;
 let state = null;            // { essay, drafts, polishes }
@@ -370,7 +370,8 @@ function renderHeader() {
         ${isGuest
           ? `<button class="btn" id="btn-prompt" title="提示词按模式配置，登录后可编辑" style="padding:6px 14px;font-size:13px">批改提示词 🔒</button>`
           : `<button class="btn" id="btn-prompt" style="padding:6px 14px;font-size:13px">批改提示词</button>`}
-        <button class="btn" id="btn-export" style="padding:6px 14px;font-size:13px">导出报告</button>
+        <button class="btn" id="btn-export" style="padding:6px 14px;font-size:13px">导出 PDF</button>
+        <button class="btn" id="btn-export-word" style="padding:6px 14px;font-size:13px">导出 Word</button>
         <button class="btn" id="btn-delete-essay" style="padding:6px 14px;font-size:13px">删除作文</button>
       </div>
     </div>`;
@@ -380,8 +381,12 @@ function renderHeader() {
     openPromptModal();
   });
   document.getElementById('btn-export').addEventListener('click', (ev) => {
-    // 仅 PDF：点击即直接生成下载（含全部稿件）
+    // PDF：点击即直接生成下载（含全部稿件）
     exportReportPdf(() => buildReportPayload(), ev.currentTarget);
+  });
+  document.getElementById('btn-export-word').addEventListener('click', (ev) => {
+    // Word：与 PDF 同一数据、同一版式语言，点击即直接生成下载
+    exportReportDocx(() => buildReportPayload(), ev.currentTarget);
   });
   document.getElementById('btn-delete-essay').addEventListener('click', async (ev) => {
     if (!confirm(`确定删除作文「${state.essay.title}」及其全部稿件、批改记录？`)) return;
