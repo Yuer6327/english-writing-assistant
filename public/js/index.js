@@ -6,7 +6,7 @@
 import {
   api, toast, getSession, loginHref, escapeHtml, formatBeijingTime, compressImageFile, gradeFor,
 } from './api.js?v=20261121a';
-import { silkScope, silkGet, silkPut, fpData, stampHtml, bindStamp } from './silk.js?v=20261121a';
+import { silkScope, silkGet, silkPut, silkDrop, fpData, stampHtml, bindStamp } from './silk.js?v=20261121a';
 
 let generation = 0;
 /** 新建表单暂存的题目图片（data URL） */
