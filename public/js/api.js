@@ -2,6 +2,8 @@
 // api.js — 统一 API 客户端
 // ============================================================
 
+import { rollNumber } from './silk.js?v=20261121a';
+
 const API_BASE = '/api';
 const AUTH_BASE = 'https://auth.yuer6327.top';
 
@@ -137,7 +139,9 @@ export const api = {
   // 管理代理（/api/billing/admin/*）已下线：计费管理迁统一认证后台
   // https://auth.yuer6327.top/admin（见 admin.js）。
   billing: {
-    me: () => request('/billing/me'),
+    // fresh=true：服务端跳过 isolate 读缓存直查 billing（写操作后取真余额用；
+    // 跨实例缓存不共享，常规读的陈旧窗口由响应里的 served_age_ms 印章如实标注）
+    me: (fresh = false) => request(`/billing/me${fresh ? '?fresh=1' : ''}`),
     redeem: (code) => request('/billing/redeem', { method: 'POST', body: JSON.stringify({ code }) }),
     usage: (limit = 50) => request(`/billing/usage?limit=${limit}`),
   },
@@ -199,24 +203,27 @@ export function toast(message, type = 'info') {
 //   （登录/退出都会整页跳转，缓存不会过期；需要强制刷新用 getSession(true)）
 let sessionCache = null;
 let sessionPromise = null;
+let sessionGen = 0;   // invalidateSession 递增：在途请求不得回写已作废的缓存
 
 /** 会话探测（不跳转）：登录返回 logged_in:true，游客返回 logged_in:false + quota */
 export function getSession(force = false) {
   if (!force && sessionCache) return Promise.resolve(sessionCache);
   if (!force && sessionPromise) return sessionPromise;
+  const myGen = sessionGen;
   sessionPromise = (async () => {
     try {
-      sessionCache = await api.me();
-      return sessionCache;
+      const me = await api.me();
+      if (myGen === sessionGen) sessionCache = me;
+      return me;
     } catch (err) {
       if (err.status === 401) {
-        sessionCache = { logged_in: false };
-        return sessionCache;
+        if (myGen === sessionGen) sessionCache = { logged_in: false };
+        return { logged_in: false };
       }
       toast(`无法验证登录状态：${err.message}`, 'error');
       return null;
     } finally {
-      sessionPromise = null;
+      if (myGen === sessionGen) sessionPromise = null;
     }
   })();
   return sessionPromise;
@@ -232,31 +239,46 @@ export async function requireAuth() {
 }
 
 /**
+ * 作废模块级会话缓存（swup 每次切页前调用）：下一次 getSession 必发网络请求。
+ * 会话 cookie 跨标签页共享，而本模块缓存只在本标签页内存里——另一标签页
+ * 登出/换号后，本标签页若继续用旧缓存，silk 缓存会按旧身份键继续读写。
+ * 每次切页重取一次会话（一次 /api/auth/me，与丝滑化之前每次整页加载的成本相同），
+ * 保证 silkScope 的身份键始终与 cookie 真实身份一致。
+ */
+export function invalidateSession() {
+  sessionGen++;
+  sessionCache = null;
+  sessionPromise = null;
+}
+
+/**
  * 扣费操作成功后刷新导航栏余额 pill（批改/精修/润色结算完成后调用）。
  * 优先用批改/润色响应里 settle 回传的余额（balanceMicro，微积分）直接刷新——
  * 免掉每次扣费后整轮 /api/auth/me 重拉（2026-11-07 审查 #6）；
  * 未带余额（免费车道/旧响应）时回退 getSession(true) 全量刷新。
- * 顺带同步 sessionCache，页面后续逻辑读到的也是新余额。静默失败不打扰用户。
+ * 数字变化走滚动动画（reduced-motion 直接落值）；顺带同步 sessionCache，
+ * 页面后续逻辑读到的也是新余额。静默失败不打扰用户。
  */
 export async function refreshBalancePill(balanceMicro) {
   const pill = document.getElementById('nav-balance-pill');
   if (!pill) return;
+  const setBalance = (micro) => rollNumber(pill, micro / 10000, { decimals: 2, suffix: ' credit' });
   if (typeof balanceMicro === 'number') {
-    pill.textContent = `${(balanceMicro / 10000).toFixed(2)} credit`;
+    setBalance(balanceMicro);
     if (sessionCache?.wallet) sessionCache.wallet.balance = balanceMicro;
     return;
   }
   try {
     const session = await getSession(true);
-    if (typeof session?.wallet?.balance === 'number') {
-      pill.textContent = `${(session.wallet.balance / 10000).toFixed(2)} credit`;
-    }
+    if (typeof session?.wallet?.balance === 'number') setBalance(session.wallet.balance);
   } catch { /* 余额刷新失败不影响主流程 */ }
 }
 
 // ── HTML escape ──
+// 注意短路条件：只对 null/undefined/'' 返回空串。不能用 !str——
+// 数值 0 / false 是合法内容（额度 used=0、latest_score=0），吞掉会渲染出「/10 今日」缺 0
 export function escapeHtml(str) {
-  if (!str) return '';
+  if (str === null || str === undefined || str === '') return '';
   // ' 也转义：属性上下文之外防未来回归（2026-11-06 审计建议）
   return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }

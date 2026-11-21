@@ -7,8 +7,9 @@
 import {
   api, toast, getSession, loginHref, escapeHtml, renderBold, formatBeijingTime, countWords,
   compressImageFile, gradeFor, refreshBalancePill,
-} from './api.js?v=20261101g';
-import { openExportModal } from './export.js?v=20261120b';
+} from './api.js?v=20261121a';
+import { openExportModal } from './export.js?v=20261121a';
+import { silkScope, silkGet, silkPut, silkDrop, fpData, stampHtml, bindStamp } from './silk.js?v=20261121a';
 
 let generation = 0;
 let state = null;            // { essay, drafts, polishes }
@@ -18,6 +19,9 @@ let selBtn = null;           // 选中片段的浮动精修按钮
 let delegatedBound = false;  // document 级委托只绑一次（swup 重复进页不叠加）
 const pendingOps = new Set(); // 跨重新渲染保持的写操作锁（防重复计费/提交）
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+
+// ── 详情缓存（silk SWR）：进页先渲染快照（含印章），复验有变化才重渲染 ──
+const SILK_STALE_MS = 10 * 60_000;   // 展示上限：超过 10 分钟的快照不再作为首屏
 
 /** 会话：游客（未登录）只能用免费通道批改，其余 AI 功能需登录 */
 let isGuest = false;
@@ -230,6 +234,8 @@ export async function init() {
   // 客服端软探测：游客也能进工作台（额度按「成功批改」由服务端计）
   const session = await getSession();
   if (!session || gen !== generation) return;
+  // 数据归属身份：登出/换账号后旧缓存整仓清空，绝不串数据
+  silkScope(session.id);
   isGuest = !session.logged_in;
   sessionQuota = session.quota || null;
   sessionName = session.username || '已登录';
@@ -239,13 +245,15 @@ export async function init() {
   reviewLane = null;
   polishLane = null;
   lastCharge = null;
+  renderedFp = null; // 模块实例跨切页存活：指纹簿记必须随本次进页重置（否则 fp 短路会吃掉冷启动渲染）
 
   const id = new URLSearchParams(location.search).get('id');
   if (!id) { window.swupNavigate('/'); return; }
 
   renderSessionBanner();
-  // 车道信息与作文数据相互独立：并行拉取，统一确认后再渲染
-  await reload(id, gen, loadLaneInfo());
+  // 车道信息与作文数据相互独立：并行拉取，统一确认后再渲染；
+  // 缓存优先：有快照先渲染，复验放后台（SWR）
+  await reload(id, gen, loadLaneInfo(), { cacheFirst: true });
   bindDelegated();
   resumePendingReview(id, gen);
 }
@@ -278,7 +286,12 @@ async function resumePendingReview(essayId, gen) {
         if (gen !== generation) return;
         const latest = (data.drafts.find(x => x.id === draftId)?.reviews || []).at(-1);
         if (latest && latest.id !== marker.previous_review_id) {
+          // 防旧响应回灌：印章强制刷新等更晚发起的渲染可能已展示该结果
+          const shownId = state?.drafts?.find(x => x.id === draftId)?.reviews?.at(-1)?.id ?? -1;
+          if (shownId >= latest.id) { localStorage.removeItem(key); return; }
           state = data;
+          renderedFp = fpData(data);
+          silkPut(`essay:${essayId}`, stripHeavyImages(data)); // 新批改结果同步进快照缓存
           activeDraftId = draftId;
           renderHeader(); renderTopic(); renderTabs(); renderDraftPanel(); renderReview();
           toast('批改完成，结果已自动恢复', 'success');
@@ -316,32 +329,118 @@ function renderSessionBanner() {
 // ============================================================
 // 数据加载与整体渲染
 // ============================================================
-async function reload(essayId, gen = generation, beforeRender = null) {
+function pickActiveDraft() {
+  if (!activeDraftId || !state.drafts.find(d => d.id === activeDraftId)) {
+    activeDraftId = state.drafts.length ? state.drafts[state.drafts.length - 1].id : null;
+  }
+}
+
+function renderAll() {
+  renderTopic();
+  renderTabs();
+  renderDraftPanel();
+  renderReview();
+}
+
+/** 缓存瘦身：题目图/手写稿图是 data URL（一组 base64 后 >1MB），原样入 sessionStorage
+ *  几篇就写满配额、之后所有缓存写入静默失败。快照剥掉图片字段（首屏先无图，
+ *  复验取回完整数据后指纹不同→自动重渲染补上图）。 */
+function stripHeavyImages(data) {
+  if (!data || !data.essay) return data;
+  const hasImages = !!(data.essay.topic_images && data.essay.topic_images.length)
+    || (data.drafts || []).some(d => d.ocr_images && d.ocr_images.length);
+  // 无图作文原样入缓存：fp 与全量一致，<5s 捷径与 fp-match 早退都正常生效
+  if (!hasImages) return data;
+  // 含图作文打 silkSlim 标记：快照缺图，reload 见到该标记不走 <5s 捷径、
+  // 复验指纹必然不同→重渲染补回题图/手写稿图（否则导出报告会丢图）
+  return {
+    ...data,
+    silkSlim: true,
+    essay: { ...data.essay, topic_images: [] },
+    drafts: (data.drafts || []).map(d => (d.ocr_images && d.ocr_images.length ? { ...d, ocr_images: [] } : d)),
+  };
+}
+
+let renderedFp = null; // 当前已渲染内容的指纹（缓存首渲染与复验/force 共用）
+
+async function reload(essayId, gen = generation, beforeRender = null, { cacheFirst = false, force = false } = {}) {
   if (gen !== generation) return;
   const headerEl = document.getElementById('wb-header');
-  if (headerEl) headerEl.innerHTML = '<div class="card"><span class="spinner"></span> 加载中...</div>';
+  // 车道目录补渲染：init 每次进页都重置 laneInfo，缓存首渲染必然用不完整车道。
+  // 并行 loadLaneInfo 到位后（loaded false→true）在所有早退分支补渲染 Tabs/面板；
+  // 用户已在面板里打字时跳过（输入绝不被重渲染清掉），车道下次 renderDraftPanel 自然带上
+  const laneWasLoaded = laneInfo.loaded;
+  const laneCatchup = () => {
+    if (laneWasLoaded || !laneInfo.loaded) return;
+    const panelEl = document.getElementById('wb-draft-panel');
+    const typing = editingDraft || !!(panelEl && document.activeElement && panelEl.contains(document.activeElement));
+    if (!typing) { renderTabs(); renderDraftPanel(); }
+  };
+
+  // 缓存优先：有快照先完整渲染（含印章），再后台复验（与 auth 平台同款 SWR）；
+  // force=true（印章点击）跳过快照直接取网络，保证「点击立即刷新」真的发请求
+  const cached = (cacheFirst && !force) ? silkGet(`essay:${essayId}`, { maxAgeMs: SILK_STALE_MS }) : null;
+  let renderedFromCache = false;
+  if (cached && cached.data && cached.data.essay && Array.isArray(cached.data.drafts)) {
+    state = cached.data;
+    renderedFp = fpData(state);
+    pickActiveDraft();
+    editingDraft = false;
+    renderHeader(cached.ageMs);
+    renderAll();
+    renderedFromCache = true;
+    if (cached.ageMs < 5000 && !cached.data.silkSlim) {
+      // 刚复验过，免一次重复请求；但并行的 loadLaneInfo 不能成孤儿——
+      // 车道目录到位后补渲染（模型下拉的目录车道/BYOK 项依赖它）。
+      // silkSlim（图片被剥离的快照）不走此捷径：必须复验把题图/手写稿图取回来
+      await beforeRender;
+      if (gen !== generation) return;
+      laneCatchup();
+      return;
+    }
+  } else if (headerEl && !headerEl.querySelector('#wb-title')) {
+    // 只在头部尚无真实内容时摆加载态（复验触发的重拉不打断当前视图）
+    headerEl.innerHTML = '<div class="card"><span class="spinner"></span> 加载中...</div>';
+  }
 
   let data;
   try {
     // 可传入并行任务；两者都成功/自行兜底后才渲染，避免车道信息闪烁
     [data] = await Promise.all([api.getEssay(essayId), beforeRender]);
   } catch (err) {
-    if (gen !== generation || !headerEl) return;
-    headerEl.innerHTML = `<div class="card">加载失败：${escapeHtml(err.message)} <a href="/">返回列表</a></div>`;
+    if (gen !== generation) return;
+    if (renderedFromCache) { laneCatchup(); return; } // 已有缓存视图：静默保留（印章已标数据年龄）
+    if (headerEl && headerEl.querySelector('#wb-title')) {
+      // 强制刷新（印章点击）失败：保留当前完整视图，只提示——绝不用错误卡砸掉已有内容
+      toast(`刷新失败：${err.message}`, 'error');
+      return;
+    }
+    if (headerEl) headerEl.innerHTML = `<div class="card">加载失败：${escapeHtml(err.message)} <a href="/">返回列表</a></div>`;
     return;
   }
   if (gen !== generation) return;
-  state = data;
+  silkPut(`essay:${essayId}`, stripHeavyImages(data));
 
-  if (!activeDraftId || !state.drafts.find(d => d.id === activeDraftId)) {
-    activeDraftId = state.drafts.length ? state.drafts[state.drafts.length - 1].id : null;
+  const f = fpData(data);
+  // renderedFromCache 守卫必不可少：renderedFp 只对「本次进页已渲染的内容」有意义。
+  // 缓存过期重进（冷启动 spinner 已挂出）时数据没变也必须真渲染，否则永远卡在加载中
+  if (renderedFromCache && f === renderedFp) {
+    // 数据没变：快照即最新——只摘掉印章，不动 DOM 其余部分（无闪烁、焦点不丢）
+    headerEl?.querySelector('[data-swr-stamp]')?.remove();
+    laneCatchup();
+    return;
   }
-  editingDraft = false;
-  renderHeader();
-  renderTopic();
-  renderTabs();
-  renderDraftPanel();
-  renderReview();
+  if (editingDraft) {
+    // 用户正在编辑稿件：重渲染会把只读视图换进 textarea、吞掉未保存正文。
+    // 最新数据已入缓存：印章点击给出提示，后台复验保持静默（印章继续如实标龄）
+    if (force) toast('稿件编辑中：最新数据已缓存，保存/取消后再刷新即可', 'info');
+    return;
+  }
+  state = data;
+  renderedFp = f;
+  pickActiveDraft();
+  renderHeader(0);
+  renderAll();
 }
 
 function activeDraft() {
@@ -353,10 +452,11 @@ function latestReview(draft) {
   return draft.reviews[draft.reviews.length - 1];
 }
 
-// ── 头部：标题 + 操作 ──
-function renderHeader() {
+// ── 头部：标题 + 操作（staleMs>0 时展示数据印章：缓存快照的年龄，点击立即复验）──
+function renderHeader(staleMs = 0) {
   const e = state.essay;
-  document.getElementById('wb-header').innerHTML = `
+  const headerEl = document.getElementById('wb-header');
+  headerEl.innerHTML = `
     <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;margin-bottom:16px;flex-wrap:wrap">
       <div>
         <div style="font-size:13px;color:var(--text-light);margin-bottom:4px"><a href="/">← 我的作文</a></div>
@@ -364,6 +464,7 @@ function renderHeader() {
         <div style="font-size:12px;color:var(--text-light);margin-top:4px">
           <span class="badge badge-completed">${escapeHtml(e.genre_label)}</span>
           满分 ${e.genre_total} 分 · 创建于 ${formatBeijingTime(e.created_at)}
+          ${stampHtml(staleMs)}
         </div>
       </div>
       <div style="display:flex;gap:8px;flex-shrink:0;flex-wrap:wrap">
@@ -375,6 +476,7 @@ function renderHeader() {
       </div>
     </div>`;
 
+  bindStamp(headerEl, () => reload(state.essay.id, generation, null, { force: true }));
   document.getElementById('btn-prompt').addEventListener('click', () => {
     if (isGuest) { showLoginPrompt('登录后可用', '提示词按模式单独配置。游客先用默认模板批改，登录后可自定义。'); return; }
     openPromptModal();
@@ -394,6 +496,7 @@ function renderHeader() {
     try {
       await api.deleteEssay(essayId);
       if (gen !== generation) return;
+      silkDrop('essays'); // 列表已变（少一篇）：作废列表快照
       toast('已删除', 'success');
       window.swupNavigate('/');
     } catch (err) {
@@ -527,7 +630,9 @@ function renderDraftPanel() {
       try {
         await api.updateDraft(d.id, text);
         if (gen !== generation) return;
+        silkDrop('essays'); // 列表的更新时间/词数已变：作废列表快照
         toast('稿件已保存', 'success');
+        editingDraft = false; // 保存成功退出编辑态：reload 才能渲染出已保存的只读视图
         await reload(essayId, gen);
       } catch (err) {
         if (gen === generation) {
@@ -564,8 +669,10 @@ function renderDraftPanel() {
       try {
         await api.deleteDraft(d.id);
         if (gen !== generation) return;
+        silkDrop('essays'); // 列表的稿数已变：作废列表快照
         toast('已删除', 'success');
         activeDraftId = null;
+        editingDraft = false; // 写路径语义：renderAll 展示删除后的真实状态
         await reload(essayId, gen);
       } catch (err) {
         if (gen === generation) {
@@ -715,6 +822,8 @@ async function runReview(e) {
       points: res.points_charged ?? 0,
       lane: res.lane || (lane === 'deepseek' ? 'paid' : lane),
     };
+    silkDrop('essays'); // 列表的最新得分/批改时间已变：作废列表快照
+    editingDraft = false; // 写路径语义：renderAll 展示新批改结果（编辑态下按钮本就不可达，防御性复位）
     await reload(essayId, gen);
     if (notPersisted) {
       // 结果只存在于本次响应里：注入内存展示，避免「已扣费但页面上什么都不出现」；
@@ -1075,9 +1184,11 @@ function openDraftModal(mode, prefill) {
         ocr_images: lastSource === 'photo' ? ocrImages : [],
       });
       if (gen !== generation) return;
+      silkDrop('essays'); // 列表的稿数已变：作废列表快照
       toast(`已保存为${nextName}`, 'success');
       closeWbModal(modal);
       activeDraftId = res.draft_id;
+      editingDraft = false; // 新稿件是只读展示语义：不带回旧稿的编辑态
       await reload(essayId, gen);
     } catch (err) {
       if (gen === generation && modal === wbModalEl) {
@@ -1242,9 +1353,11 @@ function renderPolishResult(container, result, fragment, prefixHtml = '') {
     try {
       const res = await api.createDraft(essayId, { text: newText, source: 'polish' });
       if (gen !== generation) return;
+      silkDrop('essays'); // 列表的稿数已变：作废列表快照
       toast('已采纳为新稿件', 'success');
       closeWbModal(modal);
       activeDraftId = res.draft_id;
+      editingDraft = false; // 新稿件是只读展示语义：不带回旧稿的编辑态
       await reload(essayId, gen);
     } catch (err) {
       if (gen === generation && (!modal || modal === wbModalEl)) {
@@ -1329,9 +1442,11 @@ async function runFullRewrite(e) {
         text: r.rewritten.replace(/\*\*/g, ''), source: 'polish',
       });
       if (gen !== generation) return;
+      silkDrop('essays'); // 列表的稿数已变：作废列表快照
       toast('已保存为新稿件', 'success');
       closeWbModal(modal);
       activeDraftId = created.draft_id;
+      editingDraft = false; // 新稿件是只读展示语义：不带回旧稿的编辑态
       await reload(essayId, gen);
     } catch (err) {
       if (gen === generation && modal === wbModalEl) {

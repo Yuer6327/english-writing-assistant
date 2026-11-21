@@ -57,6 +57,7 @@
 │   └── csp-hash.js            # 校验 public/*.html 内联脚本的 CSP sha256 是否与 Worker 常量一致
 ├── src/
 │   ├── index.ts               # Hono 入口：安全头 → CORS/同源校验 → 路由 → ASSETS fallback
+│   ├── lib/swr.ts             # isolate 内存 TTL 缓存（billing overview 读缓存 + 写后 swrClearAll）
 │   ├── types.ts               # Env / Vars / ReviewResult 等业务类型
 │   ├── middleware/
 │   │   ├── auth.ts            # ★ 会话：authMiddleware（必须登录）/ userMiddleware（登录或游客）
@@ -87,7 +88,9 @@
     ├── settings.html + js/settings.js # AI 配置（Agnes/BYOK+视觉模型）+ 提示词模板编辑
     ├── login.html / register.html + js/auth.js
     ├── js/api.js              # 统一客户端 + toast/压缩/compressImageFile/renderBold
-    ├── js/swup.js             # 自研 SPA 路由（SPA_PAGES: / index essay settings）
+    ├── js/silk.js             # ★ 客户端 SWR 缓存层：身份隔离 sessionStorage + 指纹比对 +
+    │                          #   滚动数字 + 数据印章（前端丝滑化的数据底座）
+    ├── js/swup.js             # 自研 SPA 路由（预取缓存 + 同文档 VT；SPA_PAGES: / index essay settings admin）
     ├── js/export.js           # 报告导出 DOCX/PDF（CDN 按需加载）
     └── css/style.css          # 兄弟项目变量体系 + 靛蓝强调色 + 工作台组件样式
 ```
@@ -118,6 +121,28 @@
 - 绑定事件用模块顶层一次性委托（essay.js 的 mouseup 委托在 document 上，init 里只做幂等绑定）。
 - `data-page-module` 在 `<main>` 自身属性上，swup 切页时显式复制（innerHTML 不带属性）。
 - quote 高亮定位：先原文 `indexOf`，失败再 `buildNormMap` 空白归一映射回原文下标（`essay.js`）。
+
+### silk 数据缓存层（2026-11-21 丝滑化，与统一认证平台同款 SWR 逻辑）
+
+`public/js/silk.js`：sessionStorage 缓存（键 `wa.silk.v1.<用户id>:<key>`）+ FNV-1a 指纹比对 + 滚动数字 + 数据印章。处理逻辑：**先渲染缓存快照 → 后台复验 → 指纹没变只摘印章不动 DOM，有变化才重渲染**。改前端数据层前必读：
+
+- **进页必须先 `silkScope(session.id)` 再有任何 silkGet/silkPut**（index/essay/settings 的 init 开头）：身份键与 cookie 真实身份对齐，异身份条目整仓清理（同身份跨刷新保留）。
+- **写路径成功后必须 `silkDrop` 对应快照**：列表聚合字段（稿数/得分/更新时间）变化 → `silkDrop('essays')`（essay.js 全部写路径 + index.js createEssay）；兑换到账 → `silkDrop('billing')`；BYOK/Agnes 保存 → `silkDrop('apistatus')`。漏掉的直接后果是 <5s 复验捷径内回列表看到写前数据。
+- 印章（`stampHtml`/`bindStamp`）：真 `<button>`（键盘可激活），显示「缓存数据 · N 秒前」；复验成功即摘（数据没变=快照即最新），复验失败保留如实标龄；印章点击走 `force`（跳过快照直接取网络）。快照年龄 >10s 才显示。
+- essay 详情快照**含图时剥掉 topic_images/ocr_images 并打 `silkSlim` 标记**（data URL 一组 >1MB，几篇写满 sessionStorage 配额后所有缓存静默失效）：silkSlim 快照不走 <5s 捷径、复验指纹不同自动重渲染补图；无图作文原样入缓存。见 essay.js `stripHeavyImages`。
+- swup 每次切页先 `invalidateSession()`（api.js）：会话 cookie 跨标签页共享而模块缓存不跨，重取保证身份键正确。
+- 展示上限 `SILK_STALE_MS = 10 分钟`；<5s 的快照免复验（但并行的 `beforeRender` 必须被 await，见 essay.js reload 的车道孤儿修复）。
+- 用户正在编辑/输入时（essay 编辑态、settings BYOK 表单聚焦）复验**不得覆盖其输入**：跳过重渲染或跳过字段填充。
+
+### swup 切页引擎（2026-11-21 增强）
+
+- 悬停 150ms/键盘聚焦预取 SPA 页面壳（htmlCache：TTL 20s、容量 12、saveData/2g 跳过、只预取 SPA_PAGES 纯壳——**绝不预取 /api/***，GET /api/essays 有惰性预置示例作文的副作用）。
+- 支持 View Transitions API 的浏览器用同文档 VT 只形变 `<main>`（CSS `view-transition-name: main`），其余退回透明度过渡；reduced-motion 双保险（JS 短路 + CSS 关动画）。
+- 过渡途中被 popstate 改道：放弃本次交换交给排队意图（避免 history 重复条目）。
+
+### 版本参数卫生
+
+静态文件内容变了 → **装载它的 URL/ import 说明符的 `?v=` 必须同步 bump**（否则回访浏览器的旧副本 import 旧 api.js URL → 同一模块双实例化 → sessionCache 分裂/游客 wg cookie 双发）。当前统一 `?v=20261121a`（api.js、silk.js、swup.js、index/essay/settings/admin/auth/export/pdf-report/word-report + 全部 HTML 引用；theme.js 未改动保持 20261027c）。改 api.js 时必须全量 grep 它的 import 说明符（9 处）。
 
 ## 安全约定（改代码前必读）
 

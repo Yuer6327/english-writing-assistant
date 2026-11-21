@@ -5,7 +5,8 @@
 
 import {
   api, toast, getSession, loginHref, escapeHtml, formatBeijingTime, compressImageFile, gradeFor,
-} from './api.js?v=20261101g';
+} from './api.js?v=20261121a';
+import { silkScope, silkGet, silkPut, fpData, stampHtml, bindStamp } from './silk.js?v=20261121a';
 
 let generation = 0;
 /** 新建表单暂存的题目图片（data URL） */
@@ -13,6 +14,10 @@ let topicImages = [];
 let compressionPending = false;
 let createPending = false;
 let session = null;
+
+// ── 列表缓存（silk SWR）：先渲染缓存快照，复验有变化才重渲染 ──
+const SILK_STALE_MS = 10 * 60_000;   // 展示上限：超过 10 分钟的快照不再作为首屏
+let listFp = null;                   // 最后渲染内容的指纹（复验去抖动）
 
 export function cleanup() {
   generation++;
@@ -27,6 +32,8 @@ export async function init() {
   // 不跳登录：游客同样进入工作流，额度由服务端按「成功批改」计数
   session = await getSession();
   if (!session || gen !== generation) return;
+  // 数据归属身份：登出/换账号后旧缓存整仓清空，绝不串数据
+  silkScope(session.id);
 
   renderBanner();
   bindCreateForm(gen);
@@ -126,6 +133,7 @@ function bindCreateForm(gen) {
         topic_images: topicImages.slice(),
       });
       if (gen !== generation) return;
+      silkDrop('essays'); // 列表已变（新增一篇）：作废列表快照，回列表必须取新
       window.swupNavigate(`/essay.html?id=${res.essay_id}`);
     } catch (err) {
       if (gen === generation) toast(err.message, 'error');
@@ -149,42 +157,23 @@ function renderThumbs(container) {
   }));
 }
 
-// ── 作文列表 ──
-async function loadEssays(gen) {
-  const el = document.getElementById('essay-list');
-  el.innerHTML = '<div class="card"><span class="spinner"></span> 加载中...</div>';
-  el.setAttribute('aria-busy', 'true');
-
-  let data;
-  try {
-    data = await api.getEssays();
-  } catch (err) {
-    if (gen !== generation || !el.isConnected) return;
-    el.removeAttribute('aria-busy');
-    el.innerHTML = `<div class="card">加载失败：${escapeHtml(err.message)}</div>`;
-    return;
-  }
-  if (gen !== generation || !el.isConnected) return;
-  el.removeAttribute('aria-busy');
-
-  if (data.quota && session) {
-    session.quota = data.quota;
-    renderBanner();
-    syncCreateAvailability();
-  }
-
+// ── 作文列表（缓存优先 + 复验去抖动）──
+/** 渲染列表主体（含数据印章）；gen 供印章点击重拉用 */
+function applyEssays(el, data, ageMs, gen) {
+  const stamp = stampHtml(ageMs);
   if (!data.essays.length) {
-    el.innerHTML = `<div class="card" style="text-align:center;color:var(--text-soft);padding:32px">还没有作文。从上方新建一篇开始吧${
+    el.innerHTML = `${stamp}<div class="card" style="text-align:center;color:var(--text-soft);padding:32px">还没有作文。从上方新建一篇开始吧${
       session?.logged_in ? '（新账号自带一篇示例）' : ''}。</div>`;
+    bindStamp(el, () => loadEssays(generation, true));
     return;
   }
 
   // 每项是真实 <a>：可键盘 Tab 聚焦、可中键/右键新窗口打开、可被读屏识别为链接
-  el.innerHTML = data.essays.map((e, i) => {
+  el.innerHTML = `${stamp}${data.essays.map((e, i) => {
     const g = e.latest_score !== null ? gradeFor(e.latest_score) : null;
     return `
     <a class="card card-link motion-reveal" href="/essay.html?id=${encodeURIComponent(e.id)}"
-       style="margin-bottom:12px;animation-delay:${Math.min(i, 8) * 35}ms" data-essay="${e.id}">
+       style="margin-bottom:12px;animation-delay:${Math.min(i, 8) * 35}ms" data-essay="${escapeHtml(e.id)}">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
         <div style="min-width:0">
           <div style="font-weight:600;font-size:16px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(e.title)}</div>
@@ -196,7 +185,7 @@ async function loadEssays(gen) {
         <div style="text-align:right;flex-shrink:0">
           ${e.latest_score !== null
             ? `<div style="display:flex;align-items:center;gap:8px;justify-content:flex-end">
-                 <div style="font-size:22px;font-weight:700;color:var(--primary);font-variant-numeric:tabular-nums">${e.latest_score}<small style="font-size:12px;color:var(--text-light)">/${25}</small></div>
+                 <div style="font-size:22px;font-weight:700;color:var(--primary);font-variant-numeric:tabular-nums">${escapeHtml(e.latest_score)}<small style="font-size:12px;color:var(--text-light)">/${25}</small></div>
                  ${g ? `<span class="grade-badge grade-sm g-${g.grade}">${g.grade}</span>` : ''}
                </div>
                <div style="font-size:11px;color:var(--text-light)">最新得分${g ? ` · ${g.label}` : ''}</div>`
@@ -204,5 +193,61 @@ async function loadEssays(gen) {
         </div>
       </div>
     </a>`;
-  }).join('');
+  }).join('')}`;
+  bindStamp(el, () => loadEssays(generation, true));
+}
+
+async function loadEssays(gen, force = false) {
+  const el = document.getElementById('essay-list');
+  if (!el || gen !== generation) return;
+
+  // 缓存优先：有快照先渲染（不闪骨架屏），后台复验
+  const cached = force ? null : silkGet('essays', { maxAgeMs: SILK_STALE_MS });
+  let renderedFromCache = false;
+  if (cached && cached.data && Array.isArray(cached.data.essays)) {
+    applyEssays(el, cached.data, cached.ageMs, gen);
+    listFp = fpData(cached.data);
+    renderedFromCache = true;
+    if (cached.ageMs < 5000) return; // 刚复验过：免一次重复请求
+  } else if (!el.querySelector('a.card-link, [data-swr-stamp]')) {
+    // 冷启动骨架屏：占住列表高度，数据到达时不再跳版；
+    // 强制刷新（印章点击）时已有内容，不打断
+    el.innerHTML = '<div class="card wb-skel" style="margin-bottom:12px"></div><div class="card wb-skel" style="margin-bottom:12px"></div>';
+    el.setAttribute('aria-busy', 'true');
+  }
+
+  let data;
+  try {
+    data = await api.getEssays();
+  } catch (err) {
+    if (gen !== generation || !el.isConnected) return;
+    // 已有缓存视图：静默保留（印章已标数据年龄）；
+    // 强制刷新失败（印章点击）也保留视图，仅 toast 提示——绝不用错误卡砸掉已有内容
+    el.removeAttribute('aria-busy');
+    if (renderedFromCache) return;
+    if (el.querySelector('a.card-link, [data-swr-stamp]')) {
+      toast(`刷新失败：${err.message}`, 'error');
+      return;
+    }
+    el.innerHTML = `<div class="card">加载失败：${escapeHtml(err.message)}</div>`;
+    return;
+  }
+  if (gen !== generation || !el.isConnected) return;
+  el.removeAttribute('aria-busy');
+  silkPut('essays', data);
+
+  if (data.quota && session) {
+    session.quota = data.quota;
+    renderBanner();
+    syncCreateAvailability();
+  }
+
+  const f = fpData(data);
+  if (renderedFromCache && f === listFp) {
+    // 内容没变：快照即最新——只摘掉印章，不动 DOM（无闪烁、焦点不丢）
+    el.querySelector('[data-swr-stamp]')?.remove();
+    return;
+  }
+  applyEssays(el, data, 0, gen);
+  listFp = f;
 }

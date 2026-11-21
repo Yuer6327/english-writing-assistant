@@ -8,6 +8,7 @@
 // ============================================================
 
 import type { Env } from '../types';
+import { swrWrap, swrClearAll } from '../lib/swr';
 
 export class BillingError extends Error {
   status: number;
@@ -75,14 +76,18 @@ export interface HoldInfo {
 /** service：'llm:agnes-flash' / 'llm:deepseek-flash' / 'ocr:baidu' / 'byok'
  *  skipQuota：跳过 billing 的免费额度判定（次数由本 Worker 的 quota_events 按
  *  「成功批改」自计，避免调用失败也扣次数） */
-export function hold(
+export async function hold(
   env: Env, userId: string, project: string, service: string,
   opts: { estInputTokens?: number; maxOutputTokens?: number; calls?: number; skipQuota?: boolean } = {},
 ): Promise<HoldInfo> {
-  return call(env, '/internal/hold', { method: 'POST', body: { userId, project, service, ...opts } }, HOLD_TIMEOUT_MS);
+  const r = await call<HoldInfo>(env, '/internal/hold', { method: 'POST', body: { userId, project, service, ...opts } }, HOLD_TIMEOUT_MS);
+  // 付费车道 hold 即冻结（billing 侧冻结即扣账），可用余额立刻变少：读缓存立即失效。
+  // 免费/0 元车道（skipQuota / byok）不动钱包，无需失效。
+  if (r.mode === 'hold') swrClearAll();
+  return r;
 }
 
-export function settle(
+export async function settle(
   env: Env, holdId: string,
   usage: {
     promptTokens?: number; completionTokens?: number;
@@ -93,13 +98,21 @@ export function settle(
   /** 可选归属校验：携带即要求 hold.user_id 匹配（纵深防御，2026-11-06 审计） */
   userId?: string,
 ): Promise<{ charged: number; refunded: number; balance: number }> {
-  return call(env, `/internal/holds/${holdId}/settle`, { method: 'POST', body: { ...usage, userId } });
+  const r = await call<{ charged: number; refunded: number; balance: number }>(
+    env, `/internal/holds/${holdId}/settle`, { method: 'POST', body: { ...usage, userId } },
+  );
+  swrClearAll(); // 余额/用量已变：读缓存立即失效
+  return r;
 }
 
-export function release(
+export async function release(
   env: Env, holdId: string, userId?: string,
 ): Promise<{ refunded: number; balance: number }> {
-  return call(env, `/internal/holds/${holdId}/release`, { method: 'POST', body: { userId } });
+  const r = await call<{ refunded: number; balance: number }>(
+    env, `/internal/holds/${holdId}/release`, { method: 'POST', body: { userId } },
+  );
+  swrClearAll(); // 余额已变：读缓存立即失效
+  return r;
 }
 
 /** 静默释放（失败路径兜底，绝不掩盖主错误）。userId 可选透传（hold 归属校验，与 settle 同口径） */
@@ -171,14 +184,18 @@ export function byokStatus(env: Env, userId: string): Promise<ByokStatus> {
 
 /** 用户自助保存 BYOK（settings 页）：走 /internal/byok/set（原 /admin/byok/set 已随
  *  per-caller 令牌拆分对本仓关闭，审查 §4.3 #8）。 */
-export function byokSet(
+export async function byokSet(
   env: Env, userId: string,
   payload: {
     key?: string; baseUrl: string; model: string;
     visionKey?: string; visionBaseUrl?: string; visionModel?: string; clear?: boolean;
   },
 ): Promise<{ ok: boolean }> {
-  return call(env, '/internal/byok/set', { method: 'POST', body: { userId, ...payload } });
+  const r = await call<{ ok: boolean }>(env, '/internal/byok/set', { method: 'POST', body: { userId, ...payload } });
+  // 防御性失效：当前 overview 缓存不含 byok 字段（byok_configured 来自未缓存的
+  // byokStatus 直调），此处清缓存无害且为将来 overview 收编 byok 字段时兜底
+  swrClearAll();
+  return r;
 }
 
 export interface BillingOverview {
@@ -196,16 +213,38 @@ export function overview(env: Env, userId: string, project = 'writing'): Promise
   return call(env, `/internal/overview/${userId}?project=${project}`);
 }
 
+// ── 读路径 isolate 缓存（丝滑化）：overview 是设置页余额/用量与批改车道目录的
+//    唯一来源（每次进设置页、每次进工作台 loadLaneInfo 都会打一次 billing），
+//    TTL 内免一次 binding 往返；billing 抖动时 ≤10min 内回退旧值不致页面挂掉。
+//    一致性边界：isolate 缓存跨实例不共享——本实例的一切写路径成功后 swrClearAll()
+//    （settle/release/redeem/byokSet/付费 hold），其它实例的读不一致最长窗口 =
+//    TTL（45s），由响应 served_age_ms 如实标注、前端印章展示，绝不当实时数据；
+//    写后需要真值的场景走 GET /api/billing/me?fresh=1 直查（绕过缓存）。──
+const OVERVIEW_TTL_MS = 45_000;
+
+export async function overviewCached(
+  env: Env, userId: string, project = 'writing',
+): Promise<{ overview: BillingOverview; ageMs: number }> {
+  const r = await swrWrap<BillingOverview>(
+    `billing:overview:${userId}:${project}`,
+    OVERVIEW_TTL_MS,
+    () => overview(env, userId, project),
+  );
+  return { overview: r.value, ageMs: r.ageMs };
+}
+
 export function usageView(
   env: Env, userId: string, limit = 50,
 ): Promise<{ usage: Record<string, unknown>[]; ledger: Record<string, unknown>[] }> {
   return call(env, `/internal/usage/${userId}?limit=${limit}`);
 }
 
-export function redeem(
+export async function redeem(
   env: Env, userId: string, code: string,
 ): Promise<{ balance: number; points: number }> {
-  return call(env, '/internal/redeem', { method: 'POST', body: { userId, code } });
+  const r = await call<{ balance: number; points: number }>(env, '/internal/redeem', { method: 'POST', body: { userId, code } });
+  swrClearAll(); // 兑换到账：读缓存立即失效
+  return r;
 }
 
 // ── 管理代理已整体删除（2026-11-07）：/admin/* 只收 auth 侧令牌，本仓无权调用。

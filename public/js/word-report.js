@@ -28,7 +28,7 @@
 // Node 侧直接驱动做回归；buildDocxBlob(data) 为浏览器壳（CDN 按需加载）。
 // 由 export.js 调用 buildDocxBlob。
 
-import { loadScript, gradeFor } from './api.js?v=20261101g';
+import { loadScript, gradeFor } from './api.js?v=20261121a';
 
 // ── CDN 资源（带 SRI：镜像被投毒时浏览器拒绝执行）──
 const DOCX_CDN = 'https://cdn.jsdmirror.com/npm/docx@8.5.0/build/index.umd.js';

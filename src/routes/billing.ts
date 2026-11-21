@@ -23,9 +23,20 @@ const billingRoutes = new Hono<{ Bindings: Env; Variables: Vars }>();
 
 billingRoutes.get('/me', authMiddleware, async (c) => {
   const userId = c.get('userId');
+  // fresh=1：写操作（兑换/扣费）后前端强制取真值——isolate 读缓存跨实例不共享，
+  // 常规读在写后 ≤45s 内可能拿到写前快照（陈旧经 served_age_ms 如实标注）
+  const fresh = c.req.query('fresh') === '1';
   let overview: billing.BillingOverview;
+  let servedAgeMs = 0;
   try {
-    overview = await billing.overview(c.env, userId, 'writing');
+    if (fresh) {
+      overview = await billing.overview(c.env, userId, 'writing');
+    } else {
+      // 读缓存（45s TTL）：settings 页/工作台车道目录共用；billing 抖动时 ≤10min 内回退旧值
+      const r = await billing.overviewCached(c.env, userId, 'writing');
+      overview = r.overview;
+      servedAgeMs = r.ageMs;
+    }
   } catch (err) {
     // billing 不可用时不再抛未捕获异常（那样前端拿到 500 无从判断），统一 503
     console.error('[billing/me] 概览查询失败:', err instanceof Error ? err.message : err);
@@ -35,7 +46,9 @@ billingRoutes.get('/me', authMiddleware, async (c) => {
   try {
     byok = await billing.byokStatus(c.env, userId);
   } catch { /* 前端可用 settings status 兜底 */ }
-  return c.json({ ...overview, byok_configured: byok.configured });
+  // served_age_ms>0 时下发：该响应来自读缓存而非实时（前端剥该字段后再做指纹，
+  // 并用印章展示数据年龄——缓存响应绝不冒充实时的）
+  return c.json({ ...overview, byok_configured: byok.configured, ...(servedAgeMs ? { served_age_ms: servedAgeMs } : {}) });
 });
 
 billingRoutes.post('/redeem', authMiddleware, async (c) => {

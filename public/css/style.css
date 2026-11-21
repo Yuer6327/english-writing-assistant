@@ -836,3 +836,60 @@ input[type="file"]::file-selector-button:hover {
   a.card-link:active,
   .card.card-link:active { transform: none; }
 }
+
+/* ============================================================
+   丝滑层：同文档 View Transitions / 骨架屏 / 数据印章
+   （与统一认证平台同款处理逻辑：先缓存后复验，有变化才滚动更新）
+   ============================================================ */
+/* 主区域单独成层：切页 VT 只形变 <main>，导航栏/页脚保持静止 */
+#main { view-transition-name: main; }
+::view-transition-old(main) { animation: vt-out .16s cubic-bezier(.2, .8, .2, 1) both; }
+::view-transition-new(main) { animation: vt-in .2s cubic-bezier(.2, .8, .2, 1) both; }
+@keyframes vt-out { to { opacity: 0; } }
+@keyframes vt-in { from { opacity: 0; } }
+
+/* 冷启动骨架屏：占住内容高度，数据到达时不再跳版 */
+.wb-skel {
+  min-height: 84px;
+  position: relative;
+  overflow: hidden;
+}
+.wb-skel::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(100deg, transparent 32%, var(--bg-soft) 50%, transparent 68%);
+  animation: silk-shimmer 1.4s ease-in-out infinite;
+}
+@keyframes silk-shimmer {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(100%); }
+}
+
+/* 数据印章：「缓存数据 · N 秒前」，点击立即复验 */
+.swr-stamp {
+  /* 真按钮形态（键盘可激活），视觉上与改造前的徽章一致 */
+  appearance: none;
+  border: none;
+  font-family: inherit;
+  display: inline-block;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--text-light);
+  background: var(--bg-soft);
+  border-radius: 999px;
+  padding: 1px 10px;
+  margin-left: 6px;
+  vertical-align: 1px;
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+.swr-stamp:active { transform: scale(.97); transition: transform 80ms ease; }
+
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-old(main),
+  ::view-transition-new(main) { animation: none !important; }
+  .wb-skel::after { animation: none; }
+  .swr-stamp:active { transform: none; }
+}

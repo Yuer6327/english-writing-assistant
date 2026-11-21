@@ -3,12 +3,19 @@
 // 基于 Swup 4 的设计模式，但不用 Swup 库本身（中国大陆网络 / 体积 / 可控性考虑）
 //
 // 实现：
-//   - 拦截同源 SPA 导航链接（<a data-spa> 或当前页在 SPA 页面集合内）
-//   - fetch 目标页 → 交换 <main id="main"> 内容 → 执行目标页 init()
-//   - 导航栏 #site-nav 持久化（不闪烁、theme 按钮状态保持），切页后按 URL 高亮
+//   - 拦截同源 SPA 导航链接：fetch 目标页 HTML → 交换 <main id="main"> → 目标页 init()
+//   - 悬停 150ms / 键盘聚焦即预取目标页壳（htmlCache，TTL 20s、容量有界），
+//     点击命中缓存则零网络等待直接进入过渡；未命中才现场拉取
+//   - 支持 View Transitions API 的浏览器用同文档 VT 只形变 <main>
+//     （#main 有 view-transition-name: main，导航栏/页脚保持静止），
+//     其余浏览器退回旧的透明度过渡（page-leaving/page-entering）
+//   - 导航栏 #site-nav 持久化，切页后按 URL 高亮；余额变化滚动更新
+//   - 每次切页前作废 api.js 的模块级会话缓存（invalidateSession）：
+//     会话 cookie 跨标签页共享而模块缓存不跨，重取保证身份键与真实 cookie 一致
 //   - 离开页面的 module 若导出了 cleanup()，切换前调用，清理轮询/全局副作用
-//   - 支持浏览器前进/后退（popstate）
-//   - 非 SPA 页面（index/login/register，无 <main>）→ 直接完整跳转，保持现状
+//   - 支持浏览器前进/后退（popstate）；过渡途中被 popstate 改道时放弃本次交换，
+//     交给排队中的最新意图，避免 history 出现重复条目
+//   - 非 SPA 页面（login/register 等，不在 SPA_PAGES）→ 完整跳转
 //
 // 页面约定（被 swup 管理的页面）：
 //   - <body> 内直接放 <nav id="site-nav">…</nav> 和 <main id="main" data-page-module="/js/xx.js">
@@ -20,6 +27,56 @@
 // ── 被 swup 管理的页面集合（其余页面走完整刷新）──
 // '/' 与 '/index.html' 同为作文列表页（Workers Assets 根路径即 index.html）
 const SPA_PAGES = ['/', '/index.html', '/essay.html', '/settings.html', '/admin.html'];
+
+// ── HTML 预取缓存：悬停/聚焦即拉取目标页，点击时零网络等待 ──
+// 只预取 swup 会拦截的静态壳（<main> 骨架，不含任何用户数据），GET 无副作用、无 secret；
+// 用户数据仍由页面模块按「缓存优先 + 复验」自管（见 silk.js）。
+const htmlCache = new Map();   // fetchPath → { html, ts }
+const HTML_TTL = 20_000;
+const HTML_MAX = 12;
+const htmlInflight = new Map();
+const PF_DELAY = 150;
+let pfTimer = null;
+let pfPath = null;
+
+function pfSlowNetwork() {
+  const conn = navigator.connection;
+  if (!conn) return false;
+  return !!conn.saveData || /(^|\b)2g(\b|$)/i.test(conn.effectiveType || '');
+}
+
+/** 写入前先淘汰：容量有界（预取的 5 个纯壳 + 实际导航过的带 query 壳都走这里） */
+function htmlCacheSet(fetchPath, html) {
+  if (htmlCache.size >= HTML_MAX && !htmlCache.has(fetchPath)) {
+    let oldestKey = null, oldestTs = Infinity;
+    for (const [k, v] of htmlCache) { if (v.ts < oldestTs) { oldestTs = v.ts; oldestKey = k; } }
+    if (oldestKey) htmlCache.delete(oldestKey);
+  }
+  htmlCache.set(fetchPath, { html, ts: Date.now() });
+}
+
+function prefetchHtml(path) {
+  const fetchPath = path === '/' ? '/index.html' : path;
+  if (!SPA_PAGES.includes(fetchPath)) return;
+  const hit = htmlCache.get(fetchPath);
+  if (hit && Date.now() - hit.ts < HTML_TTL) return;
+  if (htmlInflight.has(fetchPath) || pfSlowNetwork()) return;
+  const ctrl = new AbortController();
+  htmlInflight.set(fetchPath, ctrl);
+  fetch(fetchPath, { credentials: 'include', headers: { Accept: 'text/html' }, priority: 'low', signal: ctrl.signal })
+    .then(resp => { if (!resp.ok) throw new Error(`HTTP ${resp.status}`); return resp.text(); })
+    .then(html => { htmlCacheSet(fetchPath, html); })
+    .catch(() => { /* 预取失败静默：点击时按常规路径拉取 */ })
+    .finally(() => { htmlInflight.delete(fetchPath); });
+}
+
+function schedulePrefetch(path, immediate = false) {
+  if (!ready || pfSlowNetwork()) return;
+  clearTimeout(pfTimer);
+  pfPath = path;
+  if (immediate) { prefetchHtml(path); return; }
+  pfTimer = setTimeout(() => { if (pfPath === path) prefetchHtml(path); }, PF_DELAY);
+}
 
 // ── module 加载 Promise 缓存：退场动画期间即可并行预载 ──
 const moduleCache = new Map();
@@ -74,18 +131,29 @@ async function loadCurrentPage(preloaded = null) {
 }
 
 // ── 切页：立即反馈；HTML/模块预载与视觉过渡并行，数据成功后才交换 DOM ──
+// 预取命中 → 跳过网络等待直接进入过渡；支持 View Transitions 的浏览器
+// 用同文档 VT 做主区域形变（导航栏/页脚保持静止），其余走旧版透明度过渡。
 async function performTransition(toPath) {
   if (navigating) { pendingPath = toPath; return; }
   navigating = true;
   const main = document.getElementById('main');
-  main.setAttribute('aria-busy', 'true');
-  main.classList.add('page-pending');
+  const startPath = location.pathname + location.search;
   try {
-    // 网络期间旧页保持可见，仅降低不透明度，避免慢请求造成空白页
+    // 预取缓存命中 → 零网络等待；未命中 → 网络期间旧页保持可见（降不透明度），不闪空白
     const fetchPath = toPath === '/' ? '/index.html' : toPath;
-    const resp = await fetch(fetchPath, { credentials: 'include', headers: { Accept: 'text/html' } });
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    const html = await resp.text();
+    let html = null;
+    const hit = htmlCache.get(fetchPath);
+    if (hit && Date.now() - hit.ts < HTML_TTL) {
+      html = hit.html;
+      htmlCache.delete(fetchPath);
+    } else {
+      main.setAttribute('aria-busy', 'true');
+      main.classList.add('page-pending');
+      const resp = await fetch(fetchPath, { credentials: 'include', headers: { Accept: 'text/html' } });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      html = await resp.text();
+      htmlCacheSet(fetchPath, html);
+    }
     const doc = new DOMParser().parseFromString(html, 'text/html');
     const newMain = doc.getElementById('main');
     if (!newMain) throw new Error('目标页没有 <main>');
@@ -95,31 +163,56 @@ async function performTransition(toPath) {
       try { await currentCleanup(); } catch (e) { console.error('[swup] cleanup error:', e); }
     }
     currentCleanup = null;
-
     main.classList.remove('page-pending');
-    main.classList.add('page-leaving');
-    await waitForLeave(main);
+    main.removeAttribute('aria-busy');
 
-    main.innerHTML = newMain.innerHTML;
-    // innerHTML 不复制 <main> 自身属性
-    main.dataset.pageModule = newMain.dataset.pageModule;
-    main.classList.remove('page-leaving');
-    main.classList.add('page-entering');
-    void main.offsetWidth;
-    requestAnimationFrame(() => main.classList.remove('page-entering'));
+    // 过渡途中被 popstate 改道（用户按了后退/前进）：放弃本次交换，
+    // 交给 finally 里排队的最新意图，避免往改道后的 URL 上再 push 一条重复历史
+    if (location.pathname + location.search !== startPath && pendingPath) return;
 
-    if (toPath !== location.pathname + location.search) {
-      history.pushState({ path: toPath }, '', toPath);
+    // DOM 交换 + 路由状态：同步闭包，VT 的 updateCallback 与旧版路径共用
+    const doSwap = () => {
+      // 改道守卫必须设在交换本体首行：预检（下方）与 doSwap 之间还有 VT 回调/退场动画
+      // 约 180-240ms 窗口，期间 popstate 改道后若无此复查会向改道后 URL 上 replaceState 污染历史
+      if (location.pathname + location.search !== startPath && pendingPath) return;
+      main.innerHTML = newMain.innerHTML;
+      // innerHTML 不复制 <main> 自身属性
+      main.dataset.pageModule = newMain.dataset.pageModule;
+      if (toPath !== location.pathname + location.search) {
+        // 起点 URL 已被 popstate 改动（无 pendingPath 的边缘情形）→ 用 replaceState 顶替，
+        // 不再叠加一条历史；正常导航才 pushState
+        if (location.pathname + location.search !== startPath) {
+          history.replaceState({ path: toPath }, '', toPath);
+        } else {
+          history.pushState({ path: toPath }, '', toPath);
+        }
+      }
+      currentPath = toPath;
+      document.title = doc.title;
+      window.scrollTo(0, 0);
+      highlightNav(toPath);
+      // 键盘/读屏：切页后把焦点交回主区域，避免焦点残留在旧页已移除的元素上
+      try { main.focus({ preventScroll: true }); } catch { /* 老浏览器忽略 */ }
+      // 会话 cookie 跨标签页共享而模块缓存不跨：每次切页作废旧缓存，
+      // 页面 init 的 getSession 将按真实 cookie 身份重取（silk 数据键随之对齐）
+      invalidateSession();
+      // 入场、模块预载、页面数据初始化并行；不用数据等待拖住导航锁
+      loadCurrentPage(modulePromise).catch(err => console.error('[swup] page init failed:', err));
+    };
+
+    const useVT = !reducedMotion.matches && typeof document.startViewTransition === 'function';
+    if (useVT) {
+      const vt = document.startViewTransition(doSwap);
+      await vt.finished.catch(() => { /* VT 失败不影响已完成的 DOM 交换 */ });
+    } else {
+      main.classList.add('page-leaving');
+      await waitForLeave(main);
+      main.classList.remove('page-leaving');
+      doSwap();
+      main.classList.add('page-entering');
+      void main.offsetWidth;
+      requestAnimationFrame(() => main.classList.remove('page-entering'));
     }
-    currentPath = toPath;
-    document.title = doc.title;
-    window.scrollTo(0, 0);
-    highlightNav(toPath);
-    // 键盘/读屏：切页后把焦点交回主区域，避免焦点残留在旧页已移除的元素上
-    try { main.focus({ preventScroll: true }); } catch { /* 老浏览器忽略 */ }
-
-    // 入场、模块预载、页面数据初始化并行；不用数据等待拖住导航锁
-    loadCurrentPage(modulePromise).catch(err => console.error('[swup] page init failed:', err));
   } catch (err) {
     console.error('[swup] transition failed, full reload:', err);
     location.href = toPath;
@@ -191,6 +284,25 @@ document.addEventListener('click', async (e) => {
   await performTransition(href);
 });
 
+// ── 悬停/聚焦预取：指针停 150ms 或键盘聚焦到 SPA 链接 → 预拉目标页壳 ──
+// 触屏（无 hover 能力）不预取，避免预取预算被误触消耗
+document.addEventListener('pointerover', (e) => {
+  if (!matchMedia('(hover: hover)').matches) return;
+  const anchor = e.target.closest && e.target.closest('a[href]');
+  if (!anchor || !shouldIntercept(anchor.getAttribute('href'))) { clearTimeout(pfTimer); pfPath = null; return; }
+  schedulePrefetch(anchor.getAttribute('href'));
+});
+document.addEventListener('pointerout', (e) => {
+  if (!matchMedia('(hover: hover)').matches) return;
+  const anchor = e.target.closest && e.target.closest('a[href]');
+  if (anchor) { clearTimeout(pfTimer); pfPath = null; }
+});
+document.addEventListener('focusin', (e) => {
+  const anchor = e.target.closest && e.target.closest('a[href]');
+  if (!anchor || !shouldIntercept(anchor.getAttribute('href'))) return;
+  schedulePrefetch(anchor.getAttribute('href'), true); // 键盘导航无悬停延迟
+});
+
 // 供各页面 module 调用的导航（页面内生成的跳转，如"创建成功 → 阅读页"）
 function navigate(path) {
   if (!ready) { location.href = path; return; }
@@ -210,7 +322,8 @@ window.addEventListener('popstate', async () => {
 });
 
 // ── 初始化 ──
-import { getSession, loginHref } from './api.js?v=20261101g';
+import { getSession, loginHref, invalidateSession } from './api.js?v=20261121a';
+import { rollNumber } from './silk.js?v=20261121a';
 
 // ── 导航栏会话态（navbar 持久化，查重防重复追加；本模块全站常驻）──
 //   登录：余额 pill + 管理链接（admin）
@@ -246,14 +359,23 @@ async function injectNavbarSession() {
   if (settingsLink) settingsLink.style.display = '';
   if (logoutLink) logoutLink.style.display = '';
 
-  if (typeof session.wallet?.balance === 'number' && !document.getElementById(PILL_ID)) {
-    const pill = document.createElement('a');
-    pill.id = PILL_ID;
-    pill.className = 'badge badge-completed';
-    pill.href = '/settings.html#billing';
-    pill.style.cssText = 'font-variant-numeric:tabular-nums;text-decoration:none';
-    pill.textContent = `${(session.wallet.balance / 10000).toFixed(2)} credit`;
-    right.insertBefore(pill, settingsLink || right.lastElementChild);
+  if (typeof session.wallet?.balance === 'number') {
+    const balance = session.wallet.balance / 10000;
+    let pill = document.getElementById(PILL_ID);
+    if (!pill) {
+      pill = document.createElement('a');
+      pill.id = PILL_ID;
+      pill.className = 'badge badge-completed';
+      pill.href = '/settings.html#billing';
+      pill.style.cssText = 'font-variant-numeric:tabular-nums;text-decoration:none';
+      pill.dataset.v = String(balance);
+      pill.textContent = `${balance.toFixed(2)} credit`;
+      right.insertBefore(pill, settingsLink || right.lastElementChild);
+    } else if (pill.dataset.v !== String(balance)) {
+      // 余额变化 → 滚动式更新（reduced-motion 由 rollNumber 内直接落值）
+      pill.dataset.v = String(balance);
+      rollNumber(pill, balance, { decimals: 2, suffix: ' credit' });
+    }
   }
   if (session.role === 'admin' && !document.getElementById(ADMIN_LINK_ID)) {
     const a = document.createElement('a');

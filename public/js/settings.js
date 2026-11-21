@@ -3,10 +3,13 @@
 // swup 管理：导出 init/cleanup。表单元素随 main 每次切页重建，均在 init 中绑定。
 // ============================================================
 
-import { api, toast, requireAuth, escapeHtml, formatBeijingTime } from './api.js?v=20261101g';
+import { api, toast, requireAuth, escapeHtml, formatBeijingTime } from './api.js?v=20261121a';
+import { silkScope, silkGet, silkPut, silkDrop, fpData, stampHtml, bindStamp, rollNumber } from './silk.js?v=20261121a';
 
 let generation = 0;
 let reloadTimer = null;
+// ── silk SWR：进页先渲染缓存快照（余额/配置状态），复验有变化才重渲染 ──
+const SILK_STALE_MS = 10 * 60_000;   // 展示上限：超过 10 分钟的快照不再作为首屏
 
 export function cleanup() {
   generation++;
@@ -24,6 +27,8 @@ export async function init() {
   const gen = ++generation;
   const user = await requireAuth();
   if (!user || gen !== generation) return;
+  // 数据归属身份：登出/换账号后旧缓存整仓清空，绝不串数据
+  silkScope(user.id);
 
   // 三个区域的数据与 DOM 相互独立，并行加载、各自处理失败；
   // 计费区直接复用 requireAuth 已返回的会话（不再单独 api.me() 重拉一遍）
@@ -55,7 +60,7 @@ function quotaBar(label, used, limit) {
   return `<div style="display:flex;align-items:center;gap:8px">
       <span style="min-width:104px">${label}</span>
       <div class="score-bar-track" style="flex:1;height:6px"><div class="score-bar-fill" style="width:${pct}%"></div></div>
-      <span style="font-variant-numeric:tabular-nums;color:var(--text-light)">${used}/${limit} 今日</span>
+      <span style="font-variant-numeric:tabular-nums;color:var(--text-light)">${escapeHtml(used)}/${escapeHtml(limit)} 今日</span>
     </div>`;
 }
 
@@ -74,38 +79,18 @@ function renderQuotaRows(el, quota, billingRows) {
   el.innerHTML = (rows.join('') || '<span class="muted" style="font-size:12px">暂无额度配置</span>') + note;
 }
 
-export async function initBillingSection(gen = generation, session = null) {
+/** 渲染计费数据（余额滚动 + 额度行 + 用量表 + 数据印章）；幂等，缓存快照与复验共用 */
+function renderBillingData(me, session, ageMs) {
+  // 模型库单源：目录车道标签随 me() 懒加载刷新（用量/额度表直接可用）
+  catalogLabels = {};
+  for (const m of me.models || []) catalogLabels[m.id] = m.displayName;
+
   const balanceEl = document.getElementById('billing-balance');
   const quotaEl = document.getElementById('billing-quota');
   const tbody = document.getElementById('billing-usage-body');
   if (!balanceEl) return;
 
-  // 批改次数先渲染：它不依赖 billing，计费服务抖动时也要能看到剩余次数。
-  // session 复用 requireAuth() 返回的会话（含 quota），不再单独拉 /api/auth/me；
-  // 直接调用本函数的旧路径（无 session）按 null 兜底，仅少渲染额度行。
-  if (gen !== generation) return;
-  if (session?.quota) renderQuotaRows(quotaEl, session.quota, null);
-
-  let me;
-  try {
-    me = await api.billing.me();
-  } catch (err) {
-    if (gen !== generation) return;
-    balanceEl.textContent = '—';
-    if (!session?.quota) {
-      // 具体原因由 toast 展示，这里只留一眼可读的状态，避免重复长文案
-      quotaEl.innerHTML = '<span class="muted" style="font-size:12px">计费信息暂不可用</span>';
-    }
-    return;
-  }
-  if (gen !== generation) return;
-
-  // 模型库单源：目录车道标签随 me() 懒加载刷新（用量/额度表直接可用）
-  catalogLabels = {};
-  for (const m of me.models || []) catalogLabels[m.id] = m.displayName;
-
-  balanceEl.textContent = (me.balance / 10000).toFixed(2);
-
+  rollNumber(balanceEl, me.balance / 10000, { decimals: 2 });
   renderQuotaRows(quotaEl, session?.quota, me.quota?.writing || []);
 
   const statusBadge = (s) => s === 'ok' ? '<span class="badge badge-completed">已计费</span>'
@@ -120,6 +105,74 @@ export async function initBillingSection(gen = generation, session = null) {
       <td style="padding:6px 8px;border-bottom:1px solid var(--border)">${statusBadge(u.status)}</td>
     </tr>`).join('') || `<tr><td colspan="4" style="padding:12px 8px;color:var(--text-light)">暂无用量记录</td></tr>`;
 
+  const stampSlot = document.getElementById('billing-stamp');
+  if (stampSlot) {
+    stampSlot.innerHTML = stampHtml(ageMs);
+    bindStamp(stampSlot, () => initBillingSection(generation, session, { fresh: true }));
+  }
+}
+
+export async function initBillingSection(gen = generation, session = null, { fresh = false } = {}) {
+  const balanceEl = document.getElementById('billing-balance');
+  const quotaEl = document.getElementById('billing-quota');
+  if (!balanceEl) return;
+
+  // 批改次数先渲染：它不依赖 billing，计费服务抖动时也要能看到剩余次数。
+  // session 复用 requireAuth() 返回的会话（含 quota），不再单独拉 /api/auth/me；
+  // 直接调用本函数的旧路径（无 session）按 null 兜底，仅少渲染额度行。
+  if (gen !== generation) return;
+  if (session?.quota) renderQuotaRows(quotaEl, session.quota, null);
+
+  // 缓存优先：有 billing 快照先渲染（余额滚动到快照值），再复验
+  const cached = silkGet('billing', { maxAgeMs: SILK_STALE_MS });
+  let renderedFromCache = false;
+  let cachedFp = null;
+  if (cached && cached.data && typeof cached.data.balance === 'number') {
+    renderBillingData(cached.data, session, cached.ageMs);
+    cachedFp = fpData(cached.data);
+    renderedFromCache = true;
+    if (cached.ageMs < 5000) { bindRedeemForm(gen, session); return; }
+  }
+
+  let me = null;
+  try {
+    me = await api.billing.me(fresh);
+  } catch (err) {
+    if (gen !== generation) return;
+    if (!renderedFromCache) {
+      balanceEl.textContent = '—';
+      if (!session?.quota) {
+        // 具体原因由 toast 展示，这里只留一眼可读的状态，避免重复长文案
+        quotaEl.innerHTML = '<span class="muted" style="font-size:12px">计费信息暂不可用</span>';
+      }
+    }
+    // 已有缓存视图：静默保留（印章已标数据年龄）
+  }
+  if (me) {
+    if (gen !== generation) return;
+    // served_age_ms>0 = 这份「成功响应」来自服务端 isolate 读缓存（跨实例不共享，
+    // 写后 ≤45s 内可能是写前快照）。剥离后再做指纹，避免年龄字段扰动 fp 比对；
+    // 陈旧经印章如实标注，绝不无声地当作实时数据。
+    const servedAgeMs = typeof me.served_age_ms === 'number' ? me.served_age_ms : 0;
+    // 只要字段存在就剥离（不耦合 >0 条件）：服务端语义若变（显式下发 0）也不会漏进指纹
+    const core = 'served_age_ms' in me ? { ...me, served_age_ms: undefined } : me;
+    silkPut('billing', core);
+    const f = fpData(core);
+    if (!renderedFromCache || f !== cachedFp) {
+      renderBillingData(core, session, servedAgeMs);
+    } else {
+      // 复验没变化：快照即最新——只更新印章（服务端缓存陈旧时如实保留标注）
+      const stampSlot = document.getElementById('billing-stamp');
+      if (stampSlot) {
+        stampSlot.innerHTML = stampHtml(servedAgeMs);
+        bindStamp(stampSlot, () => initBillingSection(generation, session, { fresh: true }));
+      }
+    }
+  }
+  bindRedeemForm(gen, session);
+}
+
+function bindRedeemForm(gen, session) {
   const form = document.getElementById('billing-redeem-form');
   if (form && !form.dataset.bound) {
     form.dataset.bound = '1';
@@ -135,7 +188,10 @@ export async function initBillingSection(gen = generation, session = null) {
         if (gen !== generation) return;
         toast(`兑换成功，到账 ${(res.points / 10000).toFixed(2)} credit`, 'success');
         input.value = '';
-        await initBillingSection(gen, session);
+        silkDrop('billing'); // 到账后强制取新余额，绝不能展示兑换前的快照
+        // fresh=1：跳过服务端 isolate 读缓存直查 billing——跨实例不共享缓存，
+        // 常规重拉可能拿到兑换前的旧余额（ageMs=0 无印章）
+        await initBillingSection(gen, session, { fresh: true });
       } catch (err) {
         if (gen === generation) toast(err.message, 'error');
       } finally {
@@ -150,20 +206,8 @@ export async function initBillingSection(gen = generation, session = null) {
 // ============================================================
 // AI 服务配置
 // ============================================================
-async function initApiSection(gen = generation) {
-  let status = null;
-  let degraded = false;
-  try {
-    status = await api.getApiKeyStatus();
-  } catch (err) {
-    if (gen !== generation) return;
-    // 配置状态查不到（计费服务抖动）时也要把表单渲染出来，
-    // 否则整张卡变成空白，用户既看不到选项也不知道发生了什么
-    degraded = true;
-    status = { configured: false, provider: 'agnes' };
-    toast(err.message, 'error');
-  }
-  if (gen !== generation) return;
+/** 按状态渲染配置区（幂等：缓存快照与复验共用；表单监听在 init 里只绑一次） */
+function fillApiSection(status, degraded) {
   const configured = !!status.configured;
 
   document.getElementById('status-badge').innerHTML = degraded
@@ -189,10 +233,62 @@ async function initApiSection(gen = generation) {
 
   const radioAgnes = document.querySelector('#option-agnes input');
   const radioByok = document.querySelector('#option-byok input');
+  (configured && status.provider === 'byok' ? radioByok : radioAgnes).checked = true;
+
+  if (configured && status.provider === 'byok') {
+    // 用户正在 BYOK 表单里打字时不覆盖字段值（复验重渲染只更新展示区，输入绝不被清掉）
+    const formByokEl = document.getElementById('form-byok');
+    const typing = !!(document.activeElement && formByokEl && formByokEl.contains(document.activeElement));
+    if (!typing) {
+      document.getElementById('api-base-url').value = status.api_base_url || '';
+      document.getElementById('model-name').value = status.model_name || '';
+      if (status.vision_model_name) {
+        document.getElementById('vision-model-name').value = status.vision_model_name;
+        document.getElementById('vision-api-base-url').value = status.vision_api_base_url || '';
+      }
+    }
+    document.getElementById('api-key-tip').textContent = '（已配置，留空则保持不变）';
+  }
+}
+
+async function initApiSection(gen = generation) {
+  // 缓存优先：先按快照渲染配置区，再复验（表单监听只在本次 init 绑一次）
+  const cached = silkGet('apistatus', { maxAgeMs: SILK_STALE_MS });
+  let renderedFromCache = false;
+  let cachedFp = null;
+  let status = null;      // 最后已知状态：复验成功=新值；失败且有缓存=缓存值
+  let degraded = false;
+  if (cached && cached.data && typeof cached.data.configured === 'boolean') {
+    status = cached.data;
+    fillApiSection(cached.data, false);
+    cachedFp = fpData(cached.data);
+    renderedFromCache = true;
+  }
+  if (!renderedFromCache || (cached && cached.ageMs >= 5000)) {
+    try {
+      status = await api.getApiKeyStatus();
+      silkPut('apistatus', status);
+      if (!renderedFromCache || fpData(status) !== cachedFp) fillApiSection(status, false);
+    } catch (err) {
+      if (gen !== generation) return;
+      // 配置状态查不到（计费服务抖动）时也要把表单渲染出来，
+      // 否则整张卡变成空白，用户既看不到选项也不知道发生了什么
+      degraded = true;
+      if (!renderedFromCache) {
+        status = { configured: false, provider: 'agnes' };
+        fillApiSection(status, true);
+        toast(err.message, 'error');
+      }
+      // 已有缓存视图：静默保留（复验失败不推翻快照）
+    }
+  }
+  if (gen !== generation) return;
+  const configured = !!(status && status.configured);
+
+  const radioAgnes = document.querySelector('#option-agnes input');
+  const radioByok = document.querySelector('#option-byok input');
   const formAgnes = document.getElementById('form-agnes');
   const formByok = document.getElementById('form-byok');
-
-  (configured && status.provider === 'byok' ? radioByok : radioAgnes).checked = true;
 
   function syncForms() {
     const agnes = radioAgnes.checked;
@@ -200,16 +296,6 @@ async function initApiSection(gen = generation) {
     formByok.style.display = agnes ? 'none' : 'block';
     document.getElementById('option-agnes').classList.toggle('selected', agnes);
     document.getElementById('option-byok').classList.toggle('selected', !agnes);
-  }
-
-  if (configured && status.provider === 'byok') {
-    document.getElementById('api-base-url').value = status.api_base_url || '';
-    document.getElementById('model-name').value = status.model_name || '';
-    if (status.vision_model_name) {
-      document.getElementById('vision-model-name').value = status.vision_model_name;
-      document.getElementById('vision-api-base-url').value = status.vision_api_base_url || '';
-    }
-    document.getElementById('api-key-tip').textContent = '（已配置，留空则保持不变）';
   }
 
   syncForms();
@@ -221,10 +307,11 @@ async function initApiSection(gen = generation) {
     const btn = e.target.querySelector('button[type=submit]');
     btn.disabled = true; btn.textContent = '保存中...';
     try {
-      await api.saveApiKey({ provider: 'agnes' });
-      if (gen !== generation) return;
-      toast('已启用 Agnes 公用免费 API', 'success');
-      scheduleReload(gen);
+        await api.saveApiKey({ provider: 'agnes' });
+        if (gen !== generation) return;
+        toast('已启用 Agnes 公用免费 API', 'success');
+        silkDrop('apistatus'); // 配置已变：重载后必须取新状态，不能吃旧快照
+        scheduleReload(gen);
     } catch (err) {
       if (gen !== generation) return;
       toast(err.message, 'error');
@@ -250,10 +337,11 @@ async function initApiSection(gen = generation) {
     const btn = e.target.querySelector('button[type=submit]');
     btn.disabled = true; btn.textContent = '保存中...';
     try {
-      await api.saveApiKey(payload);
-      if (gen !== generation) return;
-      toast('配置已保存', 'success');
-      scheduleReload(gen);
+        await api.saveApiKey(payload);
+        if (gen !== generation) return;
+        toast('配置已保存', 'success');
+        silkDrop('apistatus'); // 配置已变：重载后必须取新状态，不能吃旧快照
+        scheduleReload(gen);
     } catch (err) {
       if (gen !== generation) return;
       toast(err.message, 'error');
