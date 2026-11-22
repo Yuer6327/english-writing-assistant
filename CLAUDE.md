@@ -137,8 +137,8 @@
 ### swup 切页引擎（2026-11-22 增强）
 
 - 页面壳预取四路覆盖：悬停 150ms / 键盘聚焦 / **pointerdown 按下**（触屏唯一的预热窗口）/ 启动与 visibilitychange 回前台后**空闲预热全部 SPA 壳**（htmlCache：TTL 120s、容量 12、saveData/2g 跳过、命中不清条目供后退复用——**绝不预取 /api/***，GET /api/essays 有惰性预置示例作文的副作用）。
-- 支持 View Transitions API 的浏览器用同文档 VT 只形变 `<main>`（fuwari 同款：旧页 .16s 淡出+左移让场，新页 .28s 自左侧浮入、延迟=旧页时长顺序接续）；其余退回透明度+page-in 动画；reduced-motion 双保险。
-- **VT 窗口内挂 `html.vt-running` 暂停 contentReveal 入场动画**（追加 `animation-play-state: paused !important` 规则，选择器与原规则同列）：VT 新快照是静态帧——禁用会让快照拍到「完整可见」、摘标记后动画回卷重播（闪灭重入）；暂停冻结在 t=0（快照干净、旧页在飞动画保住真实中间帧），摘标记后从起点恢复交错入场。动态重渲染不经过 VT 照常播。VT 路径 `await vt.updateCallbackDone` 让 doSwap 内部抛错穿透到完整刷新兜底（不被 finished 吞掉）。
+- 支持 View Transitions API 的浏览器用同文档 VT 只形变 `<main>`（**单向推屏**：旧页 .16s 淡出+左移让场，新页 .28s 自右侧滑入、延迟=旧页时长顺序接续——新旧运动方向一致向左，杜绝「旧页向左走、新页向右走」的方向打架；旧路径 page-in 同向自右滑入）；reduced-motion 双保险。
+- **换页期间内容入场由 `#main.no-reveal` 压制**（swup 过渡开始挂载；800ms 窗口结束时**先给已渲染元素打内联豁免** `style.animation='none'` 再摘类，选择器表 swup.js `REVEAL_SEL` 与 CSS 规则逐字一致）：页面级推屏一次性把内容带入场（快照拍到内容完整可见的页面，揭幕即就位）——壳先进场、内容再竖直浮起的双事件与方向混杂正是「动画乱」的根源；内联豁免防类摘除后 animation 规则重新匹配导致已渲染元素**回卷重播**。窗口结束后的动态更新（批改完成/草稿切换/复验重渲染）照常交错入场。VT 路径 `await vt.updateCallbackDone` 让 doSwap 内部抛错穿透到完整刷新兜底（不被 finished 吞掉）。
 - 摘 `page-pending` 等待态时先 `style.transition='none'` 强制回流再还原：否则透明度过渡中间态会被冻进 VT 旧快照。旧路径的 page-entering 摘类定时器存句柄（`enteringTimer`），重入先清。
 - **切页统一推无后缀规范 URL**（`shellFetchPath` 归一：/settings.html → /settings，/ → /）：与 Workers Assets 的 307 规范形态一致——预取/切页/后退/`shouldIntercept` 同页判定共用一个缓存键与一种比较（`.html` 与无后缀形态互点不触发重渲染）；兜底 `location.href` 必须用归一前的原始路径。
 - 切页冷路径自拉 fetch 用 `try/finally` 清理 `htmlInflight`（等值判断防覆盖后来者）——被拒 Promise 滞留会永久短路该路径预取并让后续切页整页退化；swap 后模块加载失败走 `location.reload()` 兜底（bootstrap 路径不 reload，防持久 404 刷新循环）。
@@ -147,7 +147,7 @@
 
 ### 版本参数卫生
 
-静态文件内容变了 → **装载它的 URL/ import 说明符的 `?v=` 必须同步 bump**（否则回访浏览器的旧副本 import 旧 api.js URL → 同一模块双实例化 → sessionCache 分裂/游客 wg cookie 双发）。2026-11-22 起：api.js/swup.js/style.css/index/settings/admin/auth/export/pdf-report/word-report = `20261122a`，essay.js（用户 99412fa 占用 20261122a 后递增）= `20261122c`；silk.js 未改动保持 `20261121a`，theme.js 保持 `20261027c`。改 api.js 时必须全量 grep 它的 import 说明符（9 处）。
+静态文件内容变了 → **装载它的 URL/ import 说明符的 `?v=` 必须同步 bump**（否则回访浏览器的旧副本 import 旧 api.js URL → 同一模块双实例化 → sessionCache 分裂/游客 wg cookie 双发）。2026-11-22 起：api.js/index/settings/admin/auth/export/pdf-report/word-report = `20261122a`，**swup.js/style.css = `20261122b`**（单向推屏编排 + no-reveal 入场压制），essay.js（用户 99412fa 占用 20261122a 后递增）= `20261122c`；silk.js 未改动保持 `20261121a`，theme.js 保持 `20261027c`。改 api.js 时必须全量 grep 它的 import 说明符（9 处）。
 
 ## 安全约定（改代码前必读）
 

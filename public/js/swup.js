@@ -122,6 +122,10 @@ function preloadModule(src) {
 let currentPath = shellFetchPath(location.pathname + location.search) ?? (location.pathname + location.search);
 let currentCleanup = null;   // 当前页 module 导出的 cleanup()
 let enteringTimer = null;    // 旧路径 page-entering 摘类定时器：连续切页时先清，防止砍断新一轮入场
+let revealTimer = null;      // 入场压制窗口（#main.no-reveal）摘类定时器：重入先清
+// 入场压制目标选择器：与 style.css 的 #main.no-reveal 规则保持逐字一致。
+// 约定：.motion-reveal 只允许用在 #main 内（压制/豁免均按 main 作用域生效）
+const REVEAL_SEL = '.motion-reveal, #main .container > .card, #session-banner > *, #wb-header > *, #wb-topic > *, #wb-draft-tabs > *, #wb-draft-panel > .card, #wb-review > *, #admin-root > *';
 let navigating = false;
 let pendingPath = null;      // 切页期间只保留最后一次导航意图
 let ready = false;           // bootstrap 完成前，点击导航走完整刷新避免竞态
@@ -170,6 +174,12 @@ async function performTransition(rawToPath) {
   primeSession();
   const main = document.getElementById('main');
   const startPath = location.pathname + location.search;
+  // 入场动画压制（CSS contentReveal 处有注）：换页期间内容不单独竖直浮起，
+  // 由页面级推屏过渡一次性带入场——壳与内容分两波、方向各异正是「动画乱」的根源。
+  // 窗口结束时先给已渲染元素打内联豁免再摘类：直接摘类会让已渲染元素动画
+  // 回卷重播（闪灭重入）；之后的动态更新（批改完成/草稿切换）照常交错入场
+  if (revealTimer) { clearTimeout(revealTimer); revealTimer = null; }
+  main.classList.add('no-reveal');
   let toPath = null;
   let toHash = '';
   try {
@@ -272,21 +282,21 @@ async function performTransition(rawToPath) {
       if (toHash) {
         setTimeout(() => document.getElementById(toHash.slice(1))?.scrollIntoView(), 180);
       }
+      // 入场压制窗口（800ms > VT 全程 440ms）：期间渲染的内容不打动画，随揭幕
+      // 一次性就位。窗口结束时给已渲染元素打内联豁免再摘类——豁免是关键一步，
+      // 否则类摘除会让 animation 规则重新匹配、已渲染元素从 t=0 回卷重播。
+      // 之后（用户停留期间的复验/批改完成等）插入的新元素照常交错入场
+      if (revealTimer) clearTimeout(revealTimer);
+      revealTimer = setTimeout(() => { revealTimer = null; settleRevealWindow(main); }, 800);
     };
 
     const useVT = !reducedMotion.matches && typeof document.startViewTransition === 'function';
     if (useVT) {
-      // vt-running 挂载期间【暂停】内容块入场动画（CSS contentReveal 处有注）：
-      // VT 新快照是静态帧——禁用会拍到「完整可见」、摘标记后动画回卷重播（闪灭重入）；
-      // 暂停则冻结在 t=0，摘标记后从起点恢复，正好呈现交错入场。
-      // startViewTransition 同步抛错时立即摘标记，再交外层走完整刷新兜底
-      document.documentElement.classList.add('vt-running');
-      const clearVtFlag = () => document.documentElement.classList.remove('vt-running');
-      let vt = null;
-      try { vt = document.startViewTransition(doSwap); } catch (e) { clearVtFlag(); throw e; }
-      vt.finished.then(clearVtFlag, clearVtFlag);
-      // doSwap 内部抛错（如 Safari 的 pushState 频率配额）不能被 finished 静默吞掉：
-      // updateCallbackDone 失败即穿透到外层 catch 走完整刷新，保证 URL/状态不脱节
+      // 内容入场由 #main.no-reveal 统一压制（挂载于过渡开始）：新快照拍到
+      // 「内容完整可见」的页面，揭幕即全部就位。doSwap 内部抛错（如 Safari 的
+      // pushState 频率配额）不能被 finished 静默吞掉：updateCallbackDone 失败
+      // 即穿透到外层 catch 走完整刷新，保证 URL/状态不脱节
+      const vt = document.startViewTransition(doSwap);
       await vt.updateCallbackDone;
       await vt.finished.catch(() => { /* VT 动画失败不影响已完成的 DOM 交换 */ });
     } else {
@@ -313,8 +323,18 @@ async function performTransition(rawToPath) {
       pendingPath = null;
       const nextN = shellFetchPath(next) ?? next;   // 队列里可能是原始形态，归一后再比
       if (nextN !== currentPath) performTransition(nextN);
+      // 队列目标与当前页相同（放弃重导航）：也要收口压制窗口，否则 no-reveal
+      // 滞留会让本页后续所有动态更新永久失去交错入场（防御性收口，见 P3-1）
+      else settleRevealWindow(main);
     }
   }
+}
+
+/** 结束入场压制窗口：已渲染元素打内联豁免（防类摘除后回卷重播）→ 摘 no-reveal。
+ *  供 doSwap 的 800ms 定时器与 finally 的跳过分支共用（幂等）。 */
+function settleRevealWindow(main) {
+  try { main.querySelectorAll(REVEAL_SEL).forEach(el => { el.style.animation = 'none'; }); } catch { /* ignore */ }
+  main.classList.remove('no-reveal');
 }
 
 // ── 高亮导航栏当前项 ──
