@@ -137,7 +137,13 @@ async function laneToService(env: Env, lane: Lane): Promise<{ serviceId: string;
   if (hardcoded) return { serviceId: hardcoded, entry: null };
   const entry = (await getCatalog(env)).find((e) => e.lane === lane || e.id === lane);
   if (!entry) throw new billing.BillingError(`未知模型通道：${lane}`, 400, 'unknown_lane');
-  if (!entry.enabled) throw new billing.BillingError('该模型暂不可用', 409, 'model_disabled');
+  if (!entry.enabled) {
+    // LongCat 2026-12-03（北京日）起停止提供（catalog 日切 enabled:false）；其余车道为运行时停用
+    const msg = entry.id === 'llm:longcat'
+      ? 'LongCat 体验通道已下线，请改用免费通道'
+      : '该模型暂不可用';
+    throw new billing.BillingError(msg, 409, 'model_disabled');
+  }
   return { serviceId: entry.id, entry };
 }
 

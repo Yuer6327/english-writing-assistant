@@ -41,6 +41,10 @@ const api = new Hono<{ Bindings: Env; Variables: Vars }>();
 // ── 常量 ──
 const MAX_ESSAY_CHARS = 20_000;
 
+/** LongCat 停止提供日（北京日；与 billing catalog 的 LONGCAT_SUNSET_DAY 同步）：
+ *  起游客请求 longcat 落免费通道，登录用户显式选择 longcat 由 catalog 停用判定 409。 */
+const LONGCAT_SUNSET_DAY = '2026-12-03';
+
 /** 输出上限 = 基础值 × 目录放大倍数（混合推理模型 reasoning 计入 max_tokens 预算，relay/longcat ×3、
  *  deepseek ×2、下限 8192/16384）。倍数/下限由 billing catalog 单源下发（entry），客户端不再按车道枚举。 */
 const maxOutputFor = (entry: billing.CatalogEntry | null | undefined, base: number): number => {
@@ -532,9 +536,11 @@ async function runReview(c: Context<{ Bindings: Env; Variables: Vars }>): Promis
   // 游客车道：免费档（缺省/free）或 LongCat 体验档（每日 1 次，UTC+8）；其余车道仍需登录。
   // longcat 的 catalog 校验（停用 409 / 目录不可用 503 / 未知车道）交给下方 resolveLane 的
   // aiConfigFail 兜底——不在此处调 laneFromBody 是为了避免多打一次 billing。
+  // LongCat 下线日（北京日 2026-12-03，与 billing catalog 的 LONGCAT_SUNSET_DAY 同步）起，
+  // 游客请求 longcat 自动落免费通道——覆盖未刷新的旧前端与手搓请求，不硬报错。
   const rawLane = typeof body.model_id === 'string' ? body.model_id : '';
   const lane: Lane = isGuest
-    ? (rawLane === 'longcat' ? 'longcat' : 'free')
+    ? (rawLane === 'longcat' && beijingDay() < LONGCAT_SUNSET_DAY ? 'longcat' : 'free')
     : await laneFromBody(c.env, userId, body.model_id);
   const draftId = parseId(c.req.param('id'));
   if (draftId === null) return c.json({ error: '稿件不存在' }, 404);

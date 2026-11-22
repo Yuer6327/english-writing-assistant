@@ -173,7 +173,7 @@ export async function checkReviewGate(
       }
       : {
         ok: false, status: 409, code: 'quota_exhausted',
-        error: `今日 ${MEMBER_DAILY_REVIEWS} 次免费批改已用完。可切换「DeepSeek（credit）」或「我的 Key」，或明天再来。`,
+        error: `今日 ${MEMBER_DAILY_REVIEWS} 次免费批改已用完。可切换「DeepSeek（官key）」或「我的 Key」，或明天再来。`,
       };
   }
   return { ok: true, state };

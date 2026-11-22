@@ -55,10 +55,17 @@ function setPanelControlsLocked(anchor, locked) {
 
 // ── 模型车道：longcat / free / byok 客户端硬编码（首屏零额外请求，billing 不可用时仍可用）；
 //    其余车道由 billing 模型库单源下发（/api/billing/me 的 models 数组，懒加载）──
-const laneInfo = { models: [], byokConfigured: false, loaded: false };
+const laneInfo = { models: [], byokConfigured: false, loaded: false, balance: null };
 let reviewLane = null;       // 批改上次选择（内存记忆）
 let polishLane = null;       // 精修上次选择
 let lastCharge = null;       // { reviewId, points, lane } 本次批改消耗（renderReview 展示）
+
+// LongCat 停止提供日（北京日；与 billing catalog LONGCAT_SUNSET_DAY 同步）：
+// 到日即不再下发选项、默认车道切免费通道（游客）/DeepSeek 或免费通道（登录用户）
+const LONGCAT_SUNSET_DAY = '2026-12-03';
+function longcatSunsetPassed() {
+  return new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Shanghai' }) >= LONGCAT_SUNSET_DAY;
+}
 
 async function loadLaneInfo() {
   if (laneInfo.loaded) return;
@@ -69,13 +76,16 @@ async function loadLaneInfo() {
     const me = await api.billing.me();
     laneInfo.models = Array.isArray(me.models) ? me.models.filter(m => m && m.lane && m.enabled) : [];
     laneInfo.byokConfigured = !!me.byok_configured;
+    laneInfo.balance = typeof me.balance === 'number' ? me.balance : null;  // 微点；默认车道判定用
     laneInfo.loaded = true;
   } catch { /* billing 不可用时仅显示硬编码车道（longcat/free/byok） */ }
 }
 
-/** LongCat 体验档是否可选：游客不请求 billing 恒可用（停用由服务端 409 兜底）；
+/** LongCat 体验档是否可选：2026-12-03（北京日）起下线、一律不可选；
+ *  游客不请求 billing，下线前恒可用（停用由服务端 409 兜底）；
  *  登录用户在 billing/me 返回且目录中无启用 longcat 时隐藏（模型库单源的启停仍归 billing）。 */
 function longcatAvailable() {
+  if (longcatSunsetPassed()) return false;
   if (isGuest) return true;
   return !laneInfo.loaded || laneInfo.models.some(m => m.lane === 'longcat');
 }
@@ -86,9 +96,10 @@ function longcatLeft() {
   return Math.max(0, sessionQuota.longcat_limit - (sessionQuota.longcat_used ?? 0));
 }
 
-/** 默认车道：LongCat（限时免费档，硬编码默认，不请求 billing）；
- *  游客当日体验次数用完 → 免费通道；登录用户目录停用 longcat → byok/免费通道。 */
+/** 默认车道：已登录且 credit 余额 > 0 → DeepSeek（官key，目录在列才默认，避免 billing 不可用时误选付费档）；
+ *  其余用户（游客 / 零余额）在下线日前默认 LongCat（游客需当日体验次数未用尽），下线后默认免费通道。 */
 function defaultLane() {
+  if (!isGuest && laneInfo.balance > 0 && laneInfo.models.some(m => m.lane === 'deepseek')) return 'deepseek';
   if (longcatAvailable()) {
     if (!isGuest) return 'longcat';
     if (longcatLeft() > 0) return 'longcat';
@@ -109,18 +120,19 @@ function remainingLabel() {
 }
 
 /** 模型选择 <select> HTML（id 唯一）；value 归一到合法车道。
- *  LongCat 体验档硬编码默认首位（不请求 billing），免费档硬编码其次（含服务端配额），
- *  目录车道按 免费→付费 排序跟随其后，BYOK 恒在末位。 */
+ *  LongCat 体验档硬编码（下线日前默认，2026-12-03 起不再下发），免费档硬编码其次（含服务端配额），
+ *  目录车道按 免费→付费 排序跟随其后，BYOK 恒在末位；默认车道见 defaultLane()。 */
 function modelSelectHtml(id, remembered) {
   const lcName = laneInfo.models.find(m => m.lane === 'longcat')?.displayName || 'LongCat（免费）';
   if (isGuest) {
+    const lcOk = longcatAvailable();
     const left = longcatLeft();
-    // 体验次数用完后不再记忆 longcat（自动落回免费通道），避免选中即报错
-    const value = remembered === 'longcat' && left <= 0 ? 'free'
+    // 体验次数用完/已下线后不再记忆 longcat（自动落回免费通道），避免选中即报错
+    const value = remembered === 'longcat' && (!lcOk || left <= 0) ? 'free'
       : isKnownLane(remembered) ? remembered : defaultLane();
-    const lcSel = value === 'longcat' ? ' selected' : '';
-    return `<select class="form-input" id="${id}" aria-label="模型通道" style="width:auto;padding:4px 8px;font-size:13px" title="LongCat 每天 1 次体验；免费通道每天 3 次（一稿/二稿/三稿各一次）">
-      <option value="longcat"${lcSel}>${escapeHtml(lcName)} · ${left > 0 ? `今日剩 ${left} 次` : '今日已用完'}</option>
+    const lcSel = lcOk && value === 'longcat' ? ' selected' : '';
+    return `<select class="form-input" id="${id}" aria-label="模型通道" style="width:auto;padding:4px 8px;font-size:13px" title="${lcOk ? 'LongCat 每天 1 次体验；' : ''}免费通道每天 3 次（一稿/二稿/三稿各一次）">
+      ${lcOk ? `<option value="longcat"${lcSel}>${escapeHtml(lcName)} · ${left > 0 ? `今日剩 ${left} 次` : '今日已用完'}</option>` : ''}
       <option value="free"${lcSel ? '' : ' selected'}>免费通道 · ${escapeHtml(remainingLabel())}</option>
     </select>`;
   }
@@ -315,10 +327,10 @@ function renderSessionBanner() {
   const chips = q
     ? (isGuest
       ? `<span class="chip accent">免费批改 ${q.remaining}/${q.limit} 次</span>
-         ${q.longcat_limit != null ? `<span class="chip accent">LongCat 体验 ${Math.max(0, q.longcat_limit - (q.longcat_used ?? 0))}/${q.longcat_limit} 次</span>` : ''}
+         ${q.longcat_limit != null && longcatAvailable() ? `<span class="chip accent">LongCat 体验 ${Math.max(0, q.longcat_limit - (q.longcat_used ?? 0))}/${q.longcat_limit} 次</span>` : ''}
          <span class="chip">一稿二稿三稿 · 每稿一次</span>`
       : `<span class="chip accent">今日剩余 ${q.remaining}/${q.limit} 次免费批改</span>
-         <span class="chip">LongCat / 付费通道不计次</span>`)
+         <span class="chip">${longcatAvailable() ? 'LongCat / ' : ''}付费通道不计次</span>`)
     : '';
   el.innerHTML = isGuest
     ? `<div class="session-bar session-guest"><span class="session-who">游客试用</span>${chips}
@@ -577,9 +589,9 @@ function renderDraftPanel() {
   const draftLocked = isGuest && sessionQuota?.draft_limit !== null && sessionQuota?.draft_limit !== undefined
     && d.version >= sessionQuota.draft_limit;
   const rewriteLocked = isGuest;
-  // 游客「全用完」= 免费通道与 LongCat 体验档都没了（LongCat 还有 1 次时仍可批）
+  // 游客「全用完」= 免费通道与 LongCat 体验档都没了（LongCat 还有 1 次时仍可批；下线后只看免费通道）
   const reviewExhausted = !!sessionQuota && sessionQuota.remaining <= 0
-    && (!isGuest || longcatLeft() <= 0);
+    && (!isGuest || !longcatAvailable() || longcatLeft() <= 0);
 
   el.innerHTML = `
     <div class="card">
