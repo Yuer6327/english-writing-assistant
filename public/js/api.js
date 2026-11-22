@@ -26,8 +26,10 @@ async function request(path, options = {}) {
     credentials: 'include',
   });
 
-  // 401 → 跳统一认证登录（带 next 回跳）；必须中断调用方的成功路径
-  if (resp.status === 401) {
+  // 401 → 跳统一认证登录（带 next 回跳）；必须中断调用方的成功路径。
+  // /auth/me 是身份探测（getSession 专用）：401 交给它的分支降级为游客视图，
+  // 不硬跳——否则悬停预热这类后台请求也会触发整页跳登录，超出用户预期
+  if (resp.status === 401 && path !== '/auth/me') {
     const err = new Error('登录状态已失效，正在跳转登录');
     err.code = 'auth_required';
     err.status = 401;
@@ -204,34 +206,51 @@ export function toast(message, type = 'info') {
 let sessionCache = null;
 let sessionPromise = null;
 let sessionGen = 0;   // invalidateSession 递增：在途请求不得回写已作废的缓存
+let sessionFetchedAt = 0;   // 最近一次会话【网络取回】时刻：primeSession 的 5s 手势新鲜窗口用
 
 /** 会话探测（不跳转）：登录返回 logged_in:true，游客返回 logged_in:false + quota */
 export function getSession(force = false) {
   if (!force && sessionCache) return Promise.resolve(sessionCache);
   if (!force && sessionPromise) return sessionPromise;
   const myGen = sessionGen;
-  sessionPromise = (async () => {
+  const p = (async () => {
     try {
       const me = await api.me();
-      if (myGen === sessionGen) sessionCache = me;
+      if (myGen === sessionGen) { sessionCache = me; sessionFetchedAt = Date.now(); }
       return me;
     } catch (err) {
       if (err.status === 401) {
-        if (myGen === sessionGen) sessionCache = { logged_in: false };
+        // 401 同样是一次有效身份答案（未登录/已失效），记入新鲜度窗口。
+        // 注：/auth/me 挂 userMiddleware 且 fail-open，服务端恒 200——本分支当前
+        // 不可达，纯纵深防御（未来若改挂 authMiddleware 自动生效）。落地值无 id：
+        // silkScope(undefined) 早退、键落 'anon'——sessionStorage 本就按标签页
+        // 隔离，anon 键不会跨标签页泄漏。
+        if (myGen === sessionGen) { sessionCache = { logged_in: false }; sessionFetchedAt = Date.now(); }
         return { logged_in: false };
       }
       toast(`无法验证登录状态：${err.message}`, 'error');
       return null;
     } finally {
-      if (myGen === sessionGen) sessionPromise = null;
+      if (myGen === sessionGen) {
+        if (sessionCache) sessionPromise = null;
+        // 失败（null）负缓存 5s：同一手势内悬停→按下→点击只发一次请求、弹一条
+        // toast；期间 primeSession/getSession 共享本 Promise，不再作废重发
+        else setTimeout(() => { if (sessionPromise === p) sessionPromise = null; }, 5_000);
+      }
     }
   })();
-  return sessionPromise;
+  sessionPromise = p;
+  return p;
 }
 
-/** 需要登录的页面用：未登录直接跳统一认证（游客访问设置/管理页） */
+/**
+ * 需要登录的页面用：未登录直接跳统一认证（游客访问设置/管理页）。
+ * 非强制取缓存：swup 切页启动时已 primeSession 重取（≤5s 手势新鲜窗口），
+ * 整页直达时 bootstrap 的 injectNavbarSession 也已取过同一个请求——这里若用
+ * force=true，每次进设置/管理页都会串行多等一个 /api/auth/me 往返，正是切页卡顿主力。
+ */
 export async function requireAuth() {
-  const session = await getSession(true);
+  const session = await getSession();
   if (!session) return null;
   if (session.logged_in) return session;
   gotoAuth('login');
@@ -239,16 +258,41 @@ export async function requireAuth() {
 }
 
 /**
- * 作废模块级会话缓存（swup 每次切页前调用）：下一次 getSession 必发网络请求。
+ * 作废模块级会话缓存（primeSession 内部调用）：下一次 getSession 必发网络请求。
  * 会话 cookie 跨标签页共享，而本模块缓存只在本标签页内存里——另一标签页
  * 登出/换号后，本标签页若继续用旧缓存，silk 缓存会按旧身份键继续读写。
- * 每次切页重取一次会话（一次 /api/auth/me，与丝滑化之前每次整页加载的成本相同），
- * 保证 silkScope 的身份键始终与 cookie 真实身份一致。
+ * 作废后必伴一次重取（primeSession），保证 silkScope 的身份键始终与 cookie 真实身份一致。
  */
 export function invalidateSession() {
   sessionGen++;
   sessionCache = null;
   sessionPromise = null;
+}
+
+/**
+ * 导航手势会话预热（swup 在悬停驻留/按下/切页启动时调用）：把「会话确认」从
+ * 串行挡路变并行隐形——/api/auth/me 与 HTML 拉取/退场动画并行，页面 init 的
+ * getSession 拿到的已是就绪缓存或在途请求，切页不再有数据空窗。
+ *   - 已有在途请求 → 直接共享（绝不并发第二个 /api/auth/me：游客并发会各拿
+ *     一个新 wg cookie，页面拿 A 的会话带 B 的 cookie，数据就错位了）；
+ *   - sessionCache 距【网络取回】<5s → 直接复用（手势窗口：悬停→点击实际 ≤2s，
+ *     5s 足够覆盖；超过即作废重取，重取与退场动画并行不产生额外等待）；
+ *   - 否则作废旧缓存并后台重取，返回该 Promise（调用方 fire-and-forget 即可）。
+ * 身份安全性边界（≤5s 复用窗口 × 跨标签页换号，仅同设备物理用户可触发），三种
+ * 已知表现：①短暂显示旧身份的 silk 快照；②后台复验把新 cookie 拉到的实时数据
+ * 写进旧身份的 silk 键（下一次导航 >5s 时按真实身份整仓清理，自愈）；③窗口内
+ * cookie 被服务端吊销时，fail-open 的数据接口返回游客数据、UI 短暂混合旧身份
+ * 名与游客额度（鉴权路由则被 401 硬跳登录纠正）。客户端无法在不多打一次
+ * /auth/me 的前提下检测该窗口内的 cookie 变化——这是「同一手势内至多取一次」
+ * 的已知代价，三种表现均已在此明示。
+ */
+export function primeSession() {
+  if (sessionPromise) return sessionPromise;
+  if (sessionCache && Date.now() - sessionFetchedAt < 5_000) return null;
+  invalidateSession();
+  const p = getSession();
+  if (p && typeof p.catch === 'function') p.catch(() => {});
+  return p;
 }
 
 /**

@@ -7,9 +7,9 @@
 // （默认 PDF）与稿件范围 → 导出。
 // ============================================================
 
-import { toast } from './api.js?v=20261121a';
-import { buildPdfBlob } from './pdf-report.js?v=20261121a';
-import { buildDocxBlob } from './word-report.js?v=20261121a';
+import { toast } from './api.js?v=20261122a';
+import { buildPdfBlob } from './pdf-report.js?v=20261122a';
+import { buildDocxBlob } from './word-report.js?v=20261122a';
 
 // ============================================================
 // 模态框

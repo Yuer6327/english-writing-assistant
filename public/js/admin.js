@@ -9,7 +9,7 @@
 // billing /internal/usage，WRITING 令牌可调、只读、仅本人数据）。
 // ============================================================
 
-import { api, requireAuth } from './api.js?v=20261121a';
+import { api, requireAuth } from './api.js?v=20261122a';
 
 let generation = 0;
 

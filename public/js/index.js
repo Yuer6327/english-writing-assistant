@@ -5,7 +5,7 @@
 
 import {
   api, toast, getSession, loginHref, escapeHtml, formatBeijingTime, compressImageFile, gradeFor,
-} from './api.js?v=20261121a';
+} from './api.js?v=20261122a';
 import { silkScope, silkGet, silkPut, silkDrop, fpData, stampHtml, bindStamp } from './silk.js?v=20261121a';
 
 let generation = 0;

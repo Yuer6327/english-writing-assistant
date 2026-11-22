@@ -130,19 +130,24 @@
 - **写路径成功后必须 `silkDrop` 对应快照**：列表聚合字段（稿数/得分/更新时间）变化 → `silkDrop('essays')`（essay.js 全部写路径 + index.js createEssay）；兑换到账 → `silkDrop('billing')`；BYOK/Agnes 保存 → `silkDrop('apistatus')`。漏掉的直接后果是 <5s 复验捷径内回列表看到写前数据。
 - 印章（`stampHtml`/`bindStamp`）：真 `<button>`（键盘可激活），显示「缓存数据 · N 秒前」；复验成功即摘（数据没变=快照即最新），复验失败保留如实标龄；印章点击走 `force`（跳过快照直接取网络）。快照年龄 >10s 才显示。
 - essay 详情快照**含图时剥掉 topic_images/ocr_images 并打 `silkSlim` 标记**（data URL 一组 >1MB，几篇写满 sessionStorage 配额后所有缓存静默失效）：silkSlim 快照不走 <5s 捷径、复验指纹不同自动重渲染补图；无图作文原样入缓存。见 essay.js `stripHeavyImages`。
-- swup 每次切页先 `invalidateSession()`（api.js）：会话 cookie 跨标签页共享而模块缓存不跨，重取保证身份键正确。
-- 展示上限 `SILK_STALE_MS = 10 分钟`；<5s 的快照免复验（但并行的 `beforeRender` 必须被 await，见 essay.js reload 的车道孤儿修复）。
+- swup 每次导航先 `primeSession()`（api.js）：悬停 150ms 驻留/按下/键盘聚焦/切页启动四个入口并行重取会话（在途去重防游客双 wg cookie；`sessionCache` 距**网络取回** <5s 直接复用手势窗口——悬停→点击实际 ≤2s），页面 init 的 `getSession` 命中缓存或在途请求、会话 RTT **与过渡并行被动画掩盖**；>5s 或无缓存一律作废重取。会话请求失败（非 401）有 5s 负缓存：同一手势至多一条 toast/一次请求。身份边界（≤5s × 跨标签页换号，仅同设备物理用户）：三种已知表现——旧身份快照短暂显示、复验把新 cookie 数据写进旧身份 silk 键、吊销场景下 UI 短暂混合旧名与游客额度——下一次导航按真实身份整仓清理自愈，已在 api.js primeSession 注释逐条明示。**新增 `getSession(true)` 强制调用前必须审计其游客可达性**（force 绕过在途去重，游客可达路径上并发会双发 wg cookie）。
+- 展示上限：页面模块自定义 `SILK_STALE_MS = 10 分钟`（index.js/essay.js），silk.js 的 silkGet 默认参数同为 10 分钟；<5s 的快照免复验（但并行的 `beforeRender` 必须被 await，见 essay.js reload 的车道孤儿修复）。
 - 用户正在编辑/输入时（essay 编辑态、settings BYOK 表单聚焦）复验**不得覆盖其输入**：跳过重渲染或跳过字段填充。
 
-### swup 切页引擎（2026-11-21 增强）
+### swup 切页引擎（2026-11-22 增强）
 
-- 悬停 150ms/键盘聚焦预取 SPA 页面壳（htmlCache：TTL 20s、容量 12、saveData/2g 跳过、只预取 SPA_PAGES 纯壳——**绝不预取 /api/***，GET /api/essays 有惰性预置示例作文的副作用）。
-- 支持 View Transitions API 的浏览器用同文档 VT 只形变 `<main>`（CSS `view-transition-name: main`），其余退回透明度过渡；reduced-motion 双保险（JS 短路 + CSS 关动画）。
+- 页面壳预取四路覆盖：悬停 150ms / 键盘聚焦 / **pointerdown 按下**（触屏唯一的预热窗口）/ 启动与 visibilitychange 回前台后**空闲预热全部 SPA 壳**（htmlCache：TTL 120s、容量 12、saveData/2g 跳过、命中不清条目供后退复用——**绝不预取 /api/***，GET /api/essays 有惰性预置示例作文的副作用）。
+- 支持 View Transitions API 的浏览器用同文档 VT 只形变 `<main>`（fuwari 同款：旧页 .16s 淡出+左移让场，新页 .28s 自左侧浮入、延迟=旧页时长顺序接续）；其余退回透明度+page-in 动画；reduced-motion 双保险。
+- **VT 窗口内挂 `html.vt-running` 暂停 contentReveal 入场动画**（追加 `animation-play-state: paused !important` 规则，选择器与原规则同列）：VT 新快照是静态帧——禁用会让快照拍到「完整可见」、摘标记后动画回卷重播（闪灭重入）；暂停冻结在 t=0（快照干净、旧页在飞动画保住真实中间帧），摘标记后从起点恢复交错入场。动态重渲染不经过 VT 照常播。VT 路径 `await vt.updateCallbackDone` 让 doSwap 内部抛错穿透到完整刷新兜底（不被 finished 吞掉）。
+- 摘 `page-pending` 等待态时先 `style.transition='none'` 强制回流再还原：否则透明度过渡中间态会被冻进 VT 旧快照。旧路径的 page-entering 摘类定时器存句柄（`enteringTimer`），重入先清。
+- **切页统一推无后缀规范 URL**（`shellFetchPath` 归一：/settings.html → /settings，/ → /）：与 Workers Assets 的 307 规范形态一致——预取/切页/后退/`shouldIntercept` 同页判定共用一个缓存键与一种比较（`.html` 与无后缀形态互点不触发重渲染）；兜底 `location.href` 必须用归一前的原始路径。
+- 切页冷路径自拉 fetch 用 `try/finally` 清理 `htmlInflight`（等值判断防覆盖后来者）——被拒 Promise 滞留会永久短路该路径预取并让后续切页整页退化；swap 后模块加载失败走 `location.reload()` 兜底（bootstrap 路径不 reload，防持久 404 刷新循环）。
+- **click 监听器的四道守卫顺序不可乱**：纯 `#` 锚点放行（skip-link 的焦点转移）→ 跨源/`target=_blank` 放行（页脚外链、auth 后台链接的 pathname 可能恰落在壳集合里）→ 非壳放行 → 同壳原地不动（可带锚点就地滚动）。深链锚点（`/settings.html#card-billing`）由 performTransition 单独携带 hash（不属于缓存键）、换页 180ms 后 scrollIntoView；href 目标 id 必须与壳内真实 id 一致。
 - 过渡途中被 popstate 改道：放弃本次交换交给排队意图（避免 history 重复条目）。
 
 ### 版本参数卫生
 
-静态文件内容变了 → **装载它的 URL/ import 说明符的 `?v=` 必须同步 bump**（否则回访浏览器的旧副本 import 旧 api.js URL → 同一模块双实例化 → sessionCache 分裂/游客 wg cookie 双发）。当前统一 `?v=20261121a`（api.js、silk.js、swup.js、index/essay/settings/admin/auth/export/pdf-report/word-report + 全部 HTML 引用；theme.js 未改动保持 20261027c）。改 api.js 时必须全量 grep 它的 import 说明符（9 处）。
+静态文件内容变了 → **装载它的 URL/ import 说明符的 `?v=` 必须同步 bump**（否则回访浏览器的旧副本 import 旧 api.js URL → 同一模块双实例化 → sessionCache 分裂/游客 wg cookie 双发）。2026-11-22 起：api.js/swup.js/style.css/index/settings/admin/auth/export/pdf-report/word-report = `20261122a`，essay.js（用户 99412fa 占用 20261122a 后递增）= `20261122c`；silk.js 未改动保持 `20261121a`，theme.js 保持 `20261027c`。改 api.js 时必须全量 grep 它的 import 说明符（9 处）。
 
 ## 安全约定（改代码前必读）
 

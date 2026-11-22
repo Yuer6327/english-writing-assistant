@@ -7,8 +7,8 @@
 import {
   api, toast, getSession, loginHref, escapeHtml, renderBold, formatBeijingTime, countWords,
   compressImageFile, gradeFor, refreshBalancePill,
-} from './api.js?v=20261121a';
-import { openExportModal } from './export.js?v=20261121a';
+} from './api.js?v=20261122a';
+import { openExportModal } from './export.js?v=20261122a';
 import { silkScope, silkGet, silkPut, silkDrop, fpData, stampHtml, bindStamp } from './silk.js?v=20261121a';
 
 let generation = 0;
@@ -178,7 +178,7 @@ function showInsufficientBalance() {
         <span class="chip">免费额度</span>
       </div>
       <div style="display:flex;gap:10px;justify-content:center">
-        <a class="btn btn-primary" href="/settings.html#billing" style="text-decoration:none">去充值</a>
+        <a class="btn btn-primary" href="/settings.html#card-billing" style="text-decoration:none">去充值</a>
         <button type="button" class="btn" id="btn-402-close">知道了</button>
       </div>
     </div>
