@@ -1,0 +1,124 @@
+// ============================================================
+// review-jobs.ts — 批改任务账本（P1/P2，2026-11-28）
+// 批改迁 Cloudflare Workflows 后：POST 立即返回 job_id，工作流异步执行并在此表落状态。
+// 本表同时承担并发锁（uq_review_jobs_running 部分唯一索引，跨 isolate 可靠），
+// 替代旧进程内 Map 的 review 锁位（polish/OCR 仍用 Map + 本表运行中查询互查）。
+// 状态机：running → complete | failed | canceled；finalize 只允许一次（幂等）。
+// ============================================================
+
+import type { Env } from '../types';
+import * as billing from './billing';
+
+export interface ReviewJobRow {
+  id: string;
+  user_id: string;
+  essay_id: number;
+  draft_id: number;
+  mode: string;
+  lane: string;
+  status: 'running' | 'complete' | 'failed' | 'canceled';
+  hold_id: string | null;
+  hold_mode: string;
+  started_at: number;
+  finished_at: number | null;
+  result_json: string | null;
+  error: string | null;
+}
+
+/** running 任务的超时兜底线：批改链最坏 ~13min（辅助 cap ~145s + 主调用 budgetMs 600s）+ 步开销，
+ *  20min 之内必已完成或已 errored（工作流 run() 的 catch 会 finalize）；超线即视为引擎侧异常（卡死/丢实例）。 */
+export const REVIEW_JOB_STALE_MS = 20 * 60_000;
+/** 已结束任务（含 result_json 大对象）的保留期：前端早已消费，48h 后修剪防表无限增长。 */
+export const REVIEW_JOB_PRUNE_MS = 48 * 3600_000;
+
+/** 创建批改任务行（并即获取并发锁）：同用户已有 platform 批改在飞时 UNIQUE 冲突上抛。
+ *  id = UUID，同时用作 workflow instance id（字符规则兼容）。 */
+export async function createReviewJob(
+  env: Env,
+  p: { userId: string; essayId: number; draftId: number; mode: 'platform' | 'byok'; lane: string; holdId: string | null; holdMode: string; startedAt: number },
+): Promise<string> {
+  const id = crypto.randomUUID();
+  await env.DB.prepare(
+    `INSERT INTO review_jobs (id, user_id, essay_id, draft_id, mode, lane, status, hold_id, hold_mode, started_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?)`,
+  ).bind(id, p.userId, p.essayId, p.draftId, p.mode, p.lane, p.holdId, p.holdMode, p.startedAt, Date.now()).run();
+  return id;
+}
+
+/** 终态化（幂等）：只有 running 行会被更新——persist 步与兜底 catch / cron 清扫并发时先到先得。 */
+export async function finalizeReviewJob(
+  env: Env,
+  id: string,
+  status: 'complete' | 'failed' | 'canceled',
+  resultJson?: string,
+  errorBody?: Record<string, unknown>,
+): Promise<void> {
+  await env.DB.prepare(
+    `UPDATE review_jobs SET status = ?, result_json = ?, error = ?, finished_at = ?, updated_at = ?
+     WHERE id = ? AND status = 'running'`,
+  ).bind(status, resultJson ?? null, errorBody ? JSON.stringify(errorBody) : null, Date.now(), Date.now(), id).run();
+}
+
+/** 查任务（可选 owner 校验；job 不存在或非本人一律 404 语义）。 */
+export async function getReviewJob(env: Env, id: string, userId?: string): Promise<ReviewJobRow | null> {
+  const row = await env.DB.prepare(
+    `SELECT id, user_id, essay_id, draft_id, mode, lane, status, hold_id, hold_mode,
+            started_at, finished_at, result_json, error
+     FROM review_jobs WHERE id = ?`,
+  ).bind(id).first<ReviewJobRow>();
+  if (!row) return null;
+  if (userId && row.user_id !== userId) return null;
+  return row;
+}
+
+/** 同用户是否有 platform 批改在飞（polish/OCR 与批改互斥的成本闸，跨 isolate 可靠）。 */
+export async function hasRunningReviewJob(env: Env, userId: string): Promise<boolean> {
+  const row = await env.DB.prepare(
+    `SELECT 1 AS x FROM review_jobs WHERE user_id = ? AND status = 'running' AND mode = 'platform' LIMIT 1`,
+  ).bind(userId).first<{ x: number }>();
+  return !!row;
+}
+
+/** 取同用户在飞的 platform 批改任务（429 响应携带 active_job_id，前端可订阅它的进度）。 */
+export async function getRunningReviewJob(env: Env, userId: string): Promise<Pick<ReviewJobRow, 'id' | 'started_at'> | null> {
+  return await env.DB.prepare(
+    `SELECT id, started_at FROM review_jobs WHERE user_id = ? AND status = 'running' AND mode = 'platform'
+     ORDER BY started_at DESC LIMIT 1`,
+  ).bind(userId).first<{ id: string; started_at: number }>();
+}
+
+/** 删除刚创建还未派发的任务行（工作流实例创建失败时的回滚；正常终态走 finalize 不走这里）。 */
+export async function deleteReviewJob(env: Env, id: string): Promise<void> {
+  await env.DB.prepare('DELETE FROM review_jobs WHERE id = ? AND status = ?').bind(id, 'running').run();
+}
+
+/** cron / GET 懒清扫：超时 running 行终态化 + 释放预扣 + 尽力取消实例；超保留期行修剪。
+ *  运行中实例的取消是尽力而为（引擎不保证中断在途 fetch——#30659；上游调用自带 deadline，
+ *  白烧有上界）。返回处理数量供日志观测。 */
+export async function sweepReviewJobs(env: Env): Promise<{ finalized: number; pruned: number }> {
+  let finalized = 0;
+  const stale = await env.DB.prepare(
+    `SELECT id, user_id, hold_id, hold_mode FROM review_jobs
+     WHERE status = 'running' AND started_at < ?`,
+  ).bind(Date.now() - REVIEW_JOB_STALE_MS).all<{ id: string; user_id: string; hold_id: string | null; hold_mode: string }>();
+  for (const j of stale.results) {
+    await finalizeReviewJob(env, j.id, 'failed', undefined,
+      { error: '批改任务超时（后台执行未在预期时间内完成），请重试', code: 'job_stale' });
+    if (j.hold_mode === 'hold' && j.hold_id) {
+      await billing.releaseQuietly(env, j.hold_id, j.user_id);
+    }
+    try {
+      const inst = await env.REVIEW_WORKFLOW.get(j.id);
+      // cancel() 在现行运行时存在；安装版 workers-types 的 WorkflowInstance 类型滞后 → 结构化断言
+      await (inst as unknown as { cancel: () => Promise<void> }).cancel();
+    } catch { /* 实例不存在/已结束——目标状态已达成 */ }
+    finalized++;
+  }
+  const pruned = await env.DB.prepare(
+    `DELETE FROM review_jobs WHERE status != 'running' AND finished_at < ?`,
+  ).bind(Date.now() - REVIEW_JOB_PRUNE_MS).run();
+  if (finalized || pruned.meta.changes) {
+    console.log(`[review-jobs] 清扫：终态化 ${finalized}，修剪 ${pruned.meta.changes}`);
+  }
+  return { finalized, pruned: pruned.meta.changes };
+}

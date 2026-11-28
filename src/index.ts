@@ -74,4 +74,18 @@ app.all('*', async (c) => {
   return c.env.ASSETS.fetch(c.req.raw);
 });
 
-export default app;
+// ── 批改工作流入口（P2 迁移）：WorkflowEntrypoint 类必须从主入口导出（与 DO 同规）──
+export { ReviewWorkflow } from './workflows/review';
+
+// ── 定时任务（cron 每 5 分钟，见 wrangler.toml [triggers]）：批改任务清扫 ——
+// 卡死 running 行终态化 + 释放预扣 + 尽力取消实例；超 48h 已结束行修剪（含 result_json）
+import { sweepReviewJobs } from './utils/review-jobs';
+
+export default {
+  fetch: (req: Request, env: Env, ctx: ExecutionContext) => app.fetch(req, env, ctx),
+  scheduled: (event: ScheduledController, env: Env, ctx: ExecutionContext) => {
+    ctx.waitUntil(sweepReviewJobs(env).catch((err) =>
+      console.error('[cron] review-jobs 清扫失败:', err instanceof Error ? err.message : err)));
+  },
+};
+

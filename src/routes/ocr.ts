@@ -17,6 +17,7 @@ import { callAI, extractJSON, friendlyAIError, isAIRateLimitError } from '../uti
 import { getVisionConfig, defaultLane, aiCallOpts, type Lane } from '../utils/api-config';
 import * as billing from '../utils/billing';
 import { tryAcquire, releaseSlot } from '../utils/inflight';
+import { hasRunningReviewJob } from '../utils/review-jobs';
 import { checkGuestOcrGate, recordGuestOcr, guestIpLimitFor } from '../utils/quota';
 import { OCR_VLM_PROMPT } from '../utils/prompts';
 import { sanitizeOcrVlm } from '../utils/validate';
@@ -220,6 +221,11 @@ ocr.post('/', userMiddleware, aiRateLimit, async (c) => {
     }
   }
 
+  // 与在飞批改互斥（P1）：批改 5-10 分钟期间不接受并发 OCR（双倍烧共享额度）。
+  if (holdInfo.mode !== 'byok' && await hasRunningReviewJob(c.env, userId)) {
+    await billing.releaseQuietly(c.env, holdInfo.holdId, userId);
+    return c.json({ error: '已有批改任务进行中，请等待完成后再试', code: 'concurrent_limit' }, 429);
+  }
   const lockToken = holdInfo.mode !== 'byok' ? tryAcquire(userId) : null;
   if (holdInfo.mode !== 'byok' && lockToken === null) {
     await billing.releaseQuietly(c.env, holdInfo.holdId, userId);

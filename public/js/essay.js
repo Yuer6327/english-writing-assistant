@@ -7,7 +7,7 @@
 import {
   api, toast, getSession, loginHref, escapeHtml, renderBold, formatBeijingTime, countWords,
   compressImageFile, gradeFor, refreshBalancePill,
-} from './api.js?v=20261127a';
+} from './api.js?v=20261128b';
 import { openExportModal } from './export.js?v=20261127a';
 import { silkScope, silkGet, silkPut, silkDrop, fpData, stampHtml, bindStamp } from './silk.js?v=20261121a';
 
@@ -390,17 +390,16 @@ function renderAll() {
  *  复验取回完整数据后指纹不同→自动重渲染补上图）。 */
 function stripHeavyImages(data) {
   if (!data || !data.essay) return data;
-  const hasImages = !!(data.essay.topic_images && data.essay.topic_images.length)
-    || (data.drafts || []).some(d => d.ocr_images && d.ocr_images.length);
+  // 手写原图已退役（工单【B】2026-11-28）：详情接口不再含 ocr_images，只剥离题目图
+  const hasImages = !!(data.essay.topic_images && data.essay.topic_images.length);
   // 无图作文原样入缓存：fp 与全量一致，<5s 捷径与 fp-match 早退都正常生效
   if (!hasImages) return data;
   // 含图作文打 silkSlim 标记：快照缺图，reload 见到该标记不走 <5s 捷径、
-  // 复验指纹必然不同→重渲染补回题图/手写稿图（否则导出报告会丢图）
+  // 复验指纹必然不同→重渲染补回题图（否则导出报告会丢图）
   return {
     ...data,
     silkSlim: true,
     essay: { ...data.essay, topic_images: [] },
-    drafts: (data.drafts || []).map(d => (d.ocr_images && d.ocr_images.length ? { ...d, ocr_images: [] } : d)),
   };
 }
 
@@ -842,60 +841,35 @@ async function runReview(e) {
   const markerKey = `pending-review:${d.id}`;
   try {
     localStorage.setItem(markerKey, JSON.stringify({ started_at: Date.now(), previous_review_id: latestReview(d)?.id ?? null, essayId }));
-    const t0 = Date.now();
-    const onPing = () => {
-      const t = btn.querySelector('.busy-time');
-      if (t) t.textContent = Math.round((Date.now() - t0) / 1000) + 's · 可离开，结果会自动保存';
-    };
-    const envelope = await api.reviewDraftStream(d.id, lane, onPing);
+    // P2（2026-11-28）：批改跑在 Cloudflare Workflow 里——提交即 202，前端轮询任务状态。
+    // 断开连接/关闭页面不再取消批改，结果真正自动保存（resumePendingReview 可恢复）。
+    const submit = await api.submitReview(d.id, lane);
     if (gen !== generation) return;
-    const res = envelope.body;
-    if (envelope.status >= 400) {
+    if (submit.status >= 400) {
+      const res = submit.body || {};
+      // 撞并发锁（P1）：后端带在飞任务信息 → 订阅它，完成后自动展示，不再让用户干等后盲试
+      if (submit.status === 429 && res.code === 'concurrent_limit' && res.active_job_id) {
+        const waited = res.active_started_at ? Math.round((Date.now() - res.active_started_at) / 1000) : 0;
+        toast(`已有批改任务进行中（已 ${waited}s），完成后自动展示`, 'info');
+        const res2 = await pollReviewJob(res.active_job_id, gen, (ms) => {
+          const t = btn.querySelector('.busy-time');
+          if (t) t.textContent = Math.round(ms / 1000) + 's · 等待此前的批改完成';
+        });
+        if (gen !== generation) return;
+        await finishReview(res2, gen, d.id, essayId, lane, { doneToast: '此前发起的批改已完成' });
+        return;
+      }
       const err = new Error(res.error || '批改失败，请稍后重试');
       err.code = res.code;
       err.rate_limited = res.rate_limited;
       throw err;
     }
-    if (res.quota) {
-      sessionQuota = res.quota;
-      renderSessionBanner();
-    }
-    // 落库失败时后端不回 5xx，而是 200 + {persisted:false, result}（结果已生成、已计费、但未入库）
-    const notPersisted = res.persisted === false && res.result;
-    lastCharge = {
-      reviewId: res.review_id ?? (notPersisted ? -1 : null),
-      points: res.points_charged ?? 0,
-      // res.lane 由服务端 laneLabel() 归一为 free/paid/byok；缺字段时直接用请求车道，
-      // 不再枚举具体车道名（CLAUDE.md：本仓不维护车道表）
-      lane: res.lane || lane,
-    };
-    silkDrop('essays'); // 列表的最新得分/批改时间已变：作废列表快照
-    editingDraft = false; // 写路径语义：renderAll 展示新批改结果（编辑态下按钮本就不可达，防御性复位）
-    await reload(essayId, gen);
-    if (notPersisted) {
-      // 结果只存在于本次响应里：注入内存展示，避免「已扣费但页面上什么都不出现」；
-      // 不入 localStorage/DB，刷新后消失是已知妥协（提示用户截图保存、勿重复批改）。
-      const dd = state?.drafts?.find(x => x.id === d.id);
-      if (dd) {
-        dd.reviews = dd.reviews || [];
-        dd.reviews.push({
-          id: -1,
-          result: res.result,
-          model: res.model || '',
-          created_at: new Date().toISOString(),
-        });
-        activeDraftId = dd.id;
-        renderTabs(); renderDraftPanel(); renderReview();
-      }
-      toast('批改完成，但结果保存失败（已展示本次结果，请截图保存）；请勿重复批改，重复会再次计费', 'error');
-    } else {
-      toast('批改完成', 'success');
-    }
-    // 付费批改已结算：同步导航栏余额（游客无 pill，函数自会跳过）；
-    // 优先用响应里 settle 回传的余额，免整轮 /api/auth/me 重拉
-    refreshBalancePill(res.balance);
-    const reviewEl = document.getElementById('wb-review');
-    if (reviewEl) reviewEl.scrollIntoView({ behavior: reducedMotion.matches ? 'auto' : 'smooth' });
+    const res = await pollReviewJob(submit.body.job_id, gen, (ms) => {
+      const t = btn.querySelector('.busy-time');
+      if (t) t.textContent = Math.round(ms / 1000) + 's · 可离开，结果会自动保存';
+    });
+    if (gen !== generation) return;
+    await finishReview(res, gen, d.id, essayId, lane, {});
   } catch (err) {
     if (gen !== generation) return;
     if (!handleBillingError(err))     toast(err.message, 'error');
@@ -907,6 +881,74 @@ async function runReview(e) {
     // 用户切 Tab 触发过重新渲染时，恢复新按钮；旧按钮已由 catch/reload 处理
     if (gen === generation && !btn.isConnected && activeDraftId === d.id) renderDraftPanel();
   }
+}
+
+/** 轮询批改任务直到 complete/failed（P2）。complete → 返回最终响应体（与旧 200 envelope.body
+ *  同形状）；failed → 抛出带 code 的错误（与旧非 2xx envelope 同语义）。网络抖动跳过该轮继续。
+ *  gen 变化（切页）时抛错，由调用方的 gen 守卫静默退出。 */
+async function pollReviewJob(jobId, gen, onElapsed) {
+  for (;;) {
+    await sleep(3000);
+    if (gen !== generation) throw new Error('页面已切换');
+    let data;
+    try {
+      data = await api.getReviewJob(jobId);
+    } catch { continue; }   // 网络抖动：跳过本轮继续轮询
+    if (gen !== generation) throw new Error('页面已切换');
+    if (onElapsed) { try { onElapsed(data.elapsed_ms ?? 0); } catch { /* 回调异常不阻断轮询 */ } }
+    if (data.status === 'complete') return data.body ?? {};
+    if (data.status === 'failed') {
+      const e = data.error || {};
+      const err = new Error(e.error || '批改失败，请稍后重试');
+      err.code = e.code;
+      err.rate_limited = e.rate_limited;
+      throw err;
+    }
+  }
+}
+
+/** 批改结果落地（旧 runReview 成功路径原样搬迁）：res = 任务 complete 的响应体 */
+async function finishReview(res, gen, draftId, essayId, lane, { doneToast = '批改完成' } = {}) {
+  if (res.quota) {
+    sessionQuota = res.quota;
+    renderSessionBanner();
+  }
+  // 落库失败时后端不回 5xx，而是 200 + {persisted:false, result}（结果已生成、已计费、但未入库）
+  const notPersisted = res.persisted === false && res.result;
+  lastCharge = {
+    reviewId: res.review_id ?? (notPersisted ? -1 : null),
+    points: res.points_charged ?? 0,
+    // res.lane 由服务端 laneLabel() 归一为 free/paid/byok；缺字段时直接用请求车道，
+    // 不再枚举具体车道名（CLAUDE.md：本仓不维护车道表）
+    lane: res.lane || lane,
+  };
+  silkDrop('essays'); // 列表的最新得分/批改时间已变：作废列表快照
+  editingDraft = false; // 写路径语义：renderAll 展示新批改结果（编辑态下按钮本就不可达，防御性复位）
+  await reload(essayId, gen);
+  if (notPersisted) {
+    // P2 升级：结果同时保存在任务记录里（job 行 result_json），刷新后仍可找回；
+    // 这里注入内存展示，避免「已扣费但页面上什么都不出现」。
+    const dd = state?.drafts?.find(x => x.id === draftId);
+    if (dd) {
+      dd.reviews = dd.reviews || [];
+      dd.reviews.push({
+        id: -1,
+        result: res.result,
+        model: res.model || '',
+        created_at: new Date().toISOString(),
+      });
+      activeDraftId = dd.id;
+      renderTabs(); renderDraftPanel(); renderReview();
+    }
+    toast('批改完成，但结果保存失败（已展示本次结果，请截图保存）；请勿重复批改，重复会再次计费', 'error');
+  } else {
+    toast(doneToast, 'success');
+  }
+  // 付费批改已结算：同步导航栏余额（游客无 pill，函数自会跳过）；
+  // 优先用响应里 settle 回传的余额，免整轮 /api/auth/me 重拉
+  refreshBalancePill(res.balance);
+  const reviewEl = document.getElementById('wb-review');
+  if (reviewEl) reviewEl.scrollIntoView({ behavior: reducedMotion.matches ? 'auto' : 'smooth' });
 }
 
 function renderReview() {

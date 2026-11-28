@@ -87,53 +87,26 @@ export const api = {
   deleteDraft: (draftId) => request(`/drafts/${draftId}`, { method: 'DELETE' }),
 
   // --- 批改 / 精修 / 润色 / OCR ---
-  reviewDraft: (draftId, modelId) => request(`/drafts/${draftId}/review`, {
-    method: 'POST',
-    body: JSON.stringify(modelId ? { model_id: modelId } : {}),
-  }),
-
   /**
-   * 批改（SSE 流式）：服务端每 10s 发心跳保活边缘连接，最终结果作为最后一个 data 事件
-   * 下发（{status, body}）。onPing 在每次心跳时回调（用于展示已耗时）。
-   * 非 SSE 的即时 JSON 响应（中间件 401/429 等）同样归一为 {status, body} 返回。
+   * 批改（P2 工作流版 2026-11-28）：提交即返回 202 {job_id, started_at}，AI 链路在
+   * Cloudflare Workflow 里异步执行；门禁/计费/并发错误仍同步返回（归一 {status, body}）。
+   * 401 → 跳登录并挂起（与旧 reviewDraftStream 同语义）。
    */
-  async reviewDraftStream(draftId, modelId, onPing) {
+  async submitReview(draftId, modelId) {
     const resp = await fetch(`${API_BASE}/drafts/${draftId}/review`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       credentials: 'include',
       body: JSON.stringify(modelId ? { model_id: modelId } : {}),
     });
-    const ct = resp.headers.get('content-type') || '';
-    if (!ct.includes('text/event-stream')) {
-      const data = await resp.json().catch(() => ({}));
-      if (resp.status === 401) { gotoAuth('login'); return new Promise(() => {}); }
-      return { status: resp.status, body: data };
-    }
-    const reader = resp.body.getReader();
-    const dec = new TextDecoder();
-    let buf = '';
-    let final = null;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buf += dec.decode(value, { stream: true });
-      let idx;
-      while ((idx = buf.indexOf('\n\n')) >= 0) {
-        const frame = buf.slice(0, idx);
-        buf = buf.slice(idx + 2);
-        for (const line of frame.split('\n')) {
-          if (line.startsWith('data: ')) {
-            try { final = JSON.parse(line.slice(6)); } catch { /* 坏帧忽略 */ }
-          } else if (line.startsWith(': ping') && onPing) {
-            try { onPing(); } catch { /* 回调异常不阻断读取 */ }
-          }
-        }
-      }
-    }
-    if (final && final.status === 401) { gotoAuth('login'); return new Promise(() => {}); }
-    return final ?? { status: resp.status, body: {} };
+    const data = await resp.json().catch(() => ({}));
+    if (resp.status === 401) { gotoAuth('login'); return new Promise(() => {}); }
+    return { status: resp.status, body: data };
   },
+
+  // 批改任务状态轮询（P2）：owner 校验在服务端；complete/failed 携带最终 body / error
+  getReviewJob: (jobId) => request(`/review-jobs/${encodeURIComponent(jobId)}`),
+
   polish: (essayId, payload) => request(`/essays/${essayId}/polish`, { method: 'POST', body: JSON.stringify(payload) }),
   ocr: (images, mode) => request('/ocr', { method: 'POST', body: JSON.stringify({ images, mode }) }),
 

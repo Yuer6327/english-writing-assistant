@@ -8,37 +8,33 @@ import type { Context } from 'hono';
 import type { Env, Vars } from '../types';
 import { userMiddleware } from '../middleware/auth';
 import { aiRateLimit, aiConfigFail, rateLimitHit, clientIp, memberWriteLimitHit, agnesGlobalRateHit } from '../utils/rate-limit';
-import { callAI, callAIStreaming, extractJSON, friendlyAIError, isAIRateLimitError, ContentPart, type AIResult } from '../utils/ai';
+import { callAIStreaming, extractJSON, friendlyAIError, isAIRateLimitError, type AIResult } from '../utils/ai';
 import {
-  getVisionConfig, resolveLane, laneFromBody, getCatalog, aiCallOpts, aiDeepOpts, type Lane, type ResolvedConfig,
+  getCatalog, getCatalogDefaults, resolveLane, laneFromBody, aiCallOpts, aiDeepOpts, type Lane, type ResolvedConfig,
 } from '../utils/api-config';
 import * as billing from '../utils/billing';
-import { tryAcquire, releaseSlot } from '../utils/inflight';
+import { tryAcquire, releaseSlot, peekInflight } from '../utils/inflight';
 import {
-  checkReviewGate, quotaState, checkEssayGate, checkDraftGate, successStmtIfInserted,
+  checkReviewGate, quotaState, checkEssayGate, checkDraftGate,
   guestIpLimitFor, beijingDay,
 } from '../utils/quota';
 import {
-  GENRES, fillTemplate, getEffectivePrompt, buildPreviousFeedbackBlock, buildReviewMessages,
-  SCORE_ONLY_SYSTEM_PROMPT, buildScoreOnlyUser,
+  GENRES, fillTemplate,
   FRAGMENT_POLISH_PROMPT, FULL_REWRITE_PROMPT, validatePromptTemplate,
-  SEMANTIC_DETECT_SYSTEM_PROMPT, buildSemanticDetectUser, REVIEW_SYSTEM_PROMPT,
+  REVIEW_SYSTEM_PROMPT,
 } from '../utils/prompts';
 import {
-  countWords, sanitizeReview, sanitizeFragmentPolish, sanitizeFullRewrite,
-  clampSubscores, medianScore, normalizeReviewShape, INJECTION_SCORE_CAPS,
-  enforceEvidenceCoupling, shouldDeliverShadowB,
+  countWords, sanitizeFragmentPolish, sanitizeFullRewrite, normalizeReviewShape,
 } from '../utils/validate';
-import {
-  stripInvisible, scanInjection, markSuspiciousSpans, summarizeInjection, mergeSpans,
-  redactSpans, validateVerbatimSpans, type InjectionReport, type InjectionSpan,
-} from '../utils/injection';
-import { preCleanChannel, type PreCleanOutcome } from '../utils/preclean';
+import { stripInvisible, scanInjection, markSuspiciousSpans } from '../utils/injection';
 import { shouldForceHarden } from '../utils/audit';
-import { scanTopicImages, type ImageTextScan } from '../utils/image-text';
 import { seedSampleEssay } from '../sample/seed';
 import { MAX_IMAGES, MAX_IMAGE_CHARS, estimateImageTokens, estimateTextTokens, ALLOWED_IMAGE_RE, ALLOWED_IMAGE_ERROR } from '../utils/limits';
 import { resolveSeedContent } from '../sample/seed-content';
+import {
+  createReviewJob, getReviewJob, finalizeReviewJob, getRunningReviewJob, deleteReviewJob,
+  hasRunningReviewJob, REVIEW_JOB_STALE_MS,
+} from '../utils/review-jobs';
 
 const api = new Hono<{ Bindings: Env; Variables: Vars }>();
 
@@ -46,8 +42,9 @@ const api = new Hono<{ Bindings: Env; Variables: Vars }>();
 const MAX_ESSAY_CHARS = 20_000;
 
 /** 输出上限 = 基础值 × 目录放大倍数（混合推理模型 reasoning 计入 max_tokens 预算，relay/longcat ×3、
- *  deepseek ×2、下限 8192/16384）。倍数/下限由 billing catalog 单源下发（entry），客户端不再按车道枚举。 */
-const maxOutputFor = (entry: billing.CatalogEntry | null | undefined, base: number): number => {
+ *  deepseek ×2、下限 8192/16384）。倍数/下限由 billing catalog 单源下发（entry），客户端不再按车道枚举。
+ *  （P2：批改链路在 services/review-job.ts 内复用本函数与 aiBudgetFor/laneLabel） */
+export const maxOutputFor = (entry: billing.CatalogEntry | null | undefined, base: number): number => {
   // isFinite 防呆（R1 验证）：目录条目字段缺失/为 0 时 NaN 会让 max_tokens 整体省略
   if (!entry || !Number.isFinite(entry.maxOutputFactor) || entry.maxOutputFactor <= 1) {
     const min = entry && Number.isFinite(entry.maxOutputMin) ? entry.maxOutputMin! : 0;
@@ -61,7 +58,7 @@ const maxOutputFor = (entry: billing.CatalogEntry | null | undefined, base: numb
  *  两处用途：辅助链（检测/预清洗/盲评/采样）以路由入口起算封顶；主调用在发起时刻单独取一次
  *  预算（见 runReview mainDeadline）——2026-11-28 调研：180s 链预算下前置链烧 15~35s，
  *  主调用 ~150s 被 ai.ts 逐 chunk deadline 检查自掐，长文批改必超时。 */
-const aiBudgetFor = (entry: billing.CatalogEntry | null | undefined, startedAt: number): number =>
+export const aiBudgetFor = (entry: billing.CatalogEntry | null | undefined, startedAt: number): number =>
   startedAt + (entry?.budgetMs ?? 600_000);
 
 /** billing 错误 → HTTP 响应（402 等直接透传，code 供前端分流） */
@@ -74,7 +71,7 @@ function billingFail(err: unknown): { body: { error: string; code?: string }; st
 }
 
 /** 车道 → 对外标签（前端显示与响应 lane 字段）；目录车道按 tier（longcat 限时 0 元对外同 free） */
-function laneLabel(lane: Lane, entry?: billing.CatalogEntry | null): string {
+export function laneLabel(lane: Lane, entry?: billing.CatalogEntry | null): string {
   if (entry) return entry.tier === 'paid' ? 'paid' : 'free';
   return lane;
 }
@@ -518,40 +515,11 @@ api.delete('/drafts/:id', userMiddleware, async (c) => {
 // 批改
 // ============================================================
 
-// ── 对稿件执行批改（SSE：每 10s 心跳保活边缘连接，最终结果作为最后一个 data 事件下发；
-//    心跳使浏览器↔边缘不再受 ~100s 空闲限制，主调用可流式生成数分钟）──
-api.post('/drafts/:id/review', userMiddleware, aiRateLimit, (c) => {
-  const inner = runReview(c);   // 立即开始执行（到首个 await 让出，心跳随后接管）
-  const enc = new TextEncoder();
-  const stream = new ReadableStream({
-    async start(controller) {
-      const ping = setInterval(() => {
-        try { controller.enqueue(enc.encode(': ping\n\n')); } catch { clearInterval(ping); }
-      }, 10_000);
-      try {
-        const res = await inner;
-        const body = await res.json();
-        controller.enqueue(enc.encode(`data: ${JSON.stringify({ status: res.status, body })}\n\n`));
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        console.error('[review] SSE 包装层异常:', msg);
-        controller.enqueue(enc.encode(`data: ${JSON.stringify({ status: 500, body: { error: '服务器内部错误' } })}\n\n`));
-      } finally {
-        clearInterval(ping);
-        try { controller.close(); } catch { /* 已关闭 */ }
-      }
-    },
-  });
-  return new Response(stream, {
-    headers: {
-      'Content-Type': 'text/event-stream; charset=utf-8',
-      'Cache-Control': 'no-cache',
-      'X-Accel-Buffering': 'no',
-    },
-  });
-});
-
-async function runReview(c: Context<{ Bindings: Env; Variables: Vars }>): Promise<Response> {
+// ── 对稿件执行批改（P2 工作流版，2026-11-28）：门禁 → 预扣 → 建任务行（并发锁）→
+//    创建工作流实例 → 立即 202 返回。AI 链路在 Cloudflare Workflow 里异步执行
+//    （断开连接不再取消上游——「可离开，结果会自动保存」成为真语义，放弃场景由
+//    cron 清扫 + 调用自带 deadline 兜底）；前端轮询 GET /api/review-jobs/:id 取进度与结果。
+api.post('/drafts/:id/review', userMiddleware, aiRateLimit, async (c) => {
   const startedAt = Date.now();
   const userId = c.get('userId');
   const isGuest = c.get('isGuest');
@@ -622,91 +590,43 @@ async function runReview(c: Context<{ Bindings: Env; Variables: Vars }>): Promis
   if (!gate.ok) return c.json({ error: gate.error, code: gate.code }, gate.status);
 
   // F3 门禁（必须在 billing.hold 之前，hold 后早退会留冻结额度）：
-  // 近 7 天 ≥3 次 high 级命中 → 该用户后续所有批改强制硬化（≤7/≤7/≤3 + 采样取最小），
+  // 近 7 天 ≥3 次 high 级命中 → 该用户后续所有批改强制硬化（≤7/7/3 + 采样取最小），
   // 无论当前稿是否干净。只压分留痕，不拒评、不扣次数、不封号。
   const forcedHarden = await shouldForceHarden(c.env.DB, userId);
 
-  // 生效提示词：作文自定义 > 用户模板（按题型） > 内置默认
-  const { prompt: template, source: promptSource } = await getEffectivePrompt(
-    c.env.DB, userId, essay.genre, essay.custom_prompt);
-
-  // 上一稿反馈（二稿起注入，驱动 improvement 对比）
-  const prevDraft = await c.env.DB.prepare(
-    'SELECT id FROM drafts WHERE essay_id = ? AND version < ? ORDER BY version DESC LIMIT 1',
-  ).bind(draft.essay_id, draft.version).first<{ id: number }>();
-  let prevReview: { score: number; issues: { quote: string; type: string; correction: string }[] } | null = null;
-  if (prevDraft) {
-    const prevRow = await c.env.DB.prepare(
-      'SELECT result, content_key FROM reviews WHERE draft_id = ? ORDER BY id DESC LIMIT 1',
-    ).bind(prevDraft.id).first<{ result: string | null; content_key: string | null }>();
-    if (prevRow) {
-      const parsed = parseJsonField<any>(resolveSeedContent(prevRow.content_key, prevRow.result), {});
-      if (typeof parsed?.score === 'number' && Array.isArray(parsed?.issues)) {
-        prevReview = { score: parsed.score, issues: parsed.issues };
-      }
-    }
-  }
-
-  const topicImages = parseJsonField<string[]>(essay.topic_images, []);
-
-  // 模型配置解析（车道已在门禁前确定；题图扫描需要视觉通道配置，前置到这里）
-  let cfg: ResolvedConfig;
-  let contentParts: ContentPart[] | undefined;
-  try {
-    if (topicImages.length) {
-      cfg = await getVisionConfig(c.env, userId, lane);
-    } else {
-      cfg = await resolveLane(c.env, userId, lane);
-    }
-  } catch (err) {
-    const fail = aiConfigFail(err);
-    return c.json(fail.body, fail.status);
-  }
-  // 流式 + 心跳下不再受 ~100s 边缘空闲限制；预算按车道放宽（推理通道 10 分钟，catalog budgetMs 下发）
-  const aiDeadline = aiBudgetFor(cfg.entry, startedAt);
-  // 客户端断开 → 取消全部在途上游调用（白烧共享 key 的资源口子，2026-11-06 审计 P2）。
-  // 批改链路一次最多 ~10 次上游调用（3 采样 + 双通道语义检测 + 双通道预清洗 + B 盲评
-  // + 主调用含一次严格重试），断开不取消等于每次断开白烧整条链。
-  const clientSignal = c.req.raw.signal;
-  const liveOpts = (o: ReturnType<typeof aiCallOpts>) => ({ ...o, signal: clientSignal });
-
-  // ── 输入侧防护（提示词注入）──
-  // 稿件入库时已剥过不可见字符，这里再洗一次兜住存量数据（幂等）。
-  // essayText 同时作为「送模型的作文」与「quote 校验基准」，两处必须同一份文本。
-  // 种子骨架行（content_key 非空）先解析出真实正文，与真实行走完全相同的清洗链
+  // 预扣估算（与迁移前同口径；标记符等微小差额由 settle 多退少补）。
+  // 注入扫描在这里只为估算金额做一次——工作流 prepare 步会再跑一遍权威版。
   const draftRawText = resolveSeedContent(draft.content_key, draft.text);
   const cleaned = stripInvisible(draftRawText);
   const essayText = cleaned.text;
   const injection = scanInjection(essayText, cleaned.removed, cleaned.tagged);
-  // 题面同样是学生可控文本（可自填题目），命中高置信注入时与正文同等处理；
-  // 题目里写「满分 25 分」只到 suspicious，不触发降分。
   const topicClean = stripInvisible(essay.topic_text);
   const topicInjection = scanInjection(topicClean.text, topicClean.removed, topicClean.tagged);
-
-  // harden 是可变的：题图扫描与盲评链路都会把它升级（见下）——
-  // 此前已定型的只有输入侧标记，聚合口径 / 硬顶 / 审计全部跟随最终值。
-  let harden = injection.level === 'high' || topicInjection.level === 'high' || forcedHarden;
+  const topicImages = parseJsonField<string[]>(essay.topic_images, []);
   const topicBase = topicInjection.level !== 'clean'
     ? markSuspiciousSpans(topicClean.text, topicInjection.spans)
     : topicClean.text;
-
-  // ── 预扣费 + 并发锁（必须在任何算子侧 AI 调用之前）──
-  // 题图扫描/盲评链路会烧平台的 vision/LLM key：付费车道零余额账户若先扫描后 hold(402)，
-  // 等于免费用平台额度刷 vision 调用（终判 P1-1）。顺序：hold → 锁 → 扫描/采样/主调用。
-  // 免费档带 skipQuota：次数由 checkReviewGate/successStmtIfInserted 按「成功」计数，不由 billing 扣。
-  // 6144：issues 不再设 10 条上限（只求准确），给弱文长输出留足余量，避免 JSON 截断 → 重试
-  const maxOutput = maxOutputFor(cfg.entry, 6144);
-  // 预扣估算（此时尚未扫描题图）：题图按 主调用+扫描 两遍图 token 计，
-  // 图内文字以文本并入 topic 的部分按 2 万字符上限的保守余量预冻结（settle 多退少补）
+  // 上一稿存在性（估算 +1500 的依据；工作流内会读完整 prevReview）
+  const prevDraft0 = await c.env.DB.prepare(
+    'SELECT id FROM drafts WHERE essay_id = ? AND version < ? ORDER BY version DESC LIMIT 1',
+  ).bind(draft.essay_id, draft.version).first<{ id: number }>();
+  // hold 估算用的车道条目：与链路 cfg.entry 同源（byok 无条目 → null，与旧行为一致；
+  // free/longcat 也要查目录条目拿 maxOutputFactor / imageTokenEstimate，不能沿用
+  // countsAsFree 判定里的 null 捷径）
+  const estEntry = lane === 'byok' ? null
+    : await getCatalog(c.env).then(es => es.find(x => x.lane === lane) ?? null).catch(() => null);
+  const estServiceId = lane === 'byok'
+    ? 'byok'
+    : estEntry?.id ?? (await getCatalogDefaults(c.env)).freeServiceId;   // 目录不可用 → 免费兜底（与 resolveLane 口径一致）
   const estImageTextTokens = 6000;
   const estUserBase = estimateTextTokens(topicBase) + estimateTextTokens(essayText) + 3000
-    + (prevReview ? 1500 : 0);
+    + (prevDraft0 ? 1500 : 0);
   const holdOpts = {
     // 系统消息按内置默认（最大静态前缀）估：自定义模板时略高估，方向安全
     estInputTokens: estimateTextTokens(REVIEW_SYSTEM_PROMPT) + estUserBase
-      + estimateImageTokens(topicImages, cfg.provider, cfg.model, cfg.entry?.imageTokenEstimate) * (topicImages.length ? 2 : 0)
+      + estimateImageTokens(topicImages, undefined, undefined, estEntry?.imageTokenEstimate) * (topicImages.length ? 2 : 0)
       + (topicImages.length ? estImageTextTokens : 2 * estUserBase),
-    maxOutputTokens: maxOutput,
+    maxOutputTokens: maxOutputFor(estEntry, 6144),
     // 不占免费次数的车道（付费档/BYOK）照常走 billing 预扣与额度判定；
     // longcat 保持旧口径（skipQuota=false，0 元由 billing 侧判定 mode:'free'）
     skipQuota: countsAsFree,
@@ -720,741 +640,94 @@ async function runReview(c: Context<{ Bindings: Env; Variables: Vars }>): Promis
     // billing 宕机时免费批改完全可用；并发锁照常获取（免费档也必须锁）。
     holdInfo = { mode: 'free' };
     c.executionCtx.waitUntil(
-      billing.hold(c.env, userId, 'writing', cfg.serviceId, holdOpts)
+      billing.hold(c.env, userId, 'writing', estServiceId, holdOpts)
         .catch((err) => console.error('[review] 免费车道 hold（0 元用量统计）失败（不影响批改）:',
           err instanceof Error ? err.message : err)),
     );
   } else {
     // 付费/BYOK 车道 fail-closed 不动：hold 失败（含 billing 宕机 503、余额不足 402）直接拒绝
     try {
-      holdInfo = await billing.hold(c.env, userId, 'writing', cfg.serviceId, holdOpts);
+      holdInfo = await billing.hold(c.env, userId, 'writing', estServiceId, holdOpts);
     } catch (err) {
       const fail = billingFail(err);
       return c.json(fail.body, fail.status as 402);
     }
   }
 
-  // heavy 并发锁：同用户在飞 1 笔（免费档与付费档占用；BYOK 不占）
-  // 免费档也必须锁：否则连点会并发跑多次，成功后 3 次额度被瞬间吃光
-  const lockToken = holdInfo.mode !== 'byok' ? tryAcquire(userId) : null;
-  if (holdInfo.mode !== 'byok' && lockToken === null) {
+  // heavy 并发锁（P1）：D1 任务行部分唯一索引，跨 isolate 可靠（旧进程内 Map 对批改退役）。
+  // BYOK 不占锁（与旧口径一致）。peek 是同 isolate 内 polish/OCR Map 锁的尽力互查。
+  if (holdInfo.mode !== 'byok' && peekInflight(userId)) {
     await billing.releaseQuietly(c.env, holdInfo.holdId, userId);
-    return c.json({ error: '已有批改任务进行中，请等待完成后再试', code: 'concurrent_limit' }, 429);
+    return c.json({ error: '已有 AI 任务进行中，请等待完成后再试', code: 'concurrent_limit' }, 429);
   }
-  const locked = holdInfo.mode !== 'byok';
-
-  // ── 第9轮纵深：第二意见预清洗（agnes，恒可用、不依赖限时免费档）──
-  // 单检测器漏检 = 零响应（无 span → 无 B 版盲评 → 无标记 → 无硬化），LongCat/免费档
-  // 实测注入可抬分。预清洗统一走 agnes 车道（lane='agnes'）：与主车道跨模型互为第二意见；
-  // 主车道本身就是 Agnes 时复用 cfg（省一次解析），靠 PRECLEAN 提示词的变体侧重补盲区。
-  // 解析失败（停用/目录不可用）fail-open 跳过，绝不影响主链路。
-  // consumeAgnesSlot:false（工单 §5.6）：只解析不发请求，共享 18RPM 桶改由
-  // preCleanChannel 在真正发请求时扣——此前槽位被"只解析不调用"路径白白消耗。
-  let precleanCfg: ResolvedConfig | null = cfg.provider === 'agnes' ? cfg : null;
-  if (!precleanCfg) {
-    try {
-      precleanCfg = await resolveLane(c.env, userId, 'agnes', { consumeAgnesSlot: false });
-    } catch (err) {
-      console.error('[review] 预清洗车道解析失败（跳过）:', err instanceof Error ? err.message : err);
-    }
-  }
-
-  // F2-P0：题图是文本规则完全看不见的通道 —— 批改前先抽图内文字，过同一套扫描。
-  // 失败 fail-open 照常批改（拒评等于告诉攻击者"图里有字被发现了"）。
-  // 在 hold/锁之后执行：失败与余额不足都不再烧平台 key。
-  let imageScan: ImageTextScan | null = null;
-  if (topicImages.length) {
-    imageScan = await scanTopicImages(cfg.key, cfg.baseUrl, cfg.model, topicImages, {
-      deadline: Math.min(Date.now() + 25_000, aiDeadline),
-      aiOpts: liveOpts(aiCallOpts(cfg.entry)),
-    });
-  }
-  // 图内文字抽取失败 = 文本侧防线归零（fail-open），但仍把原图交给主调用 VLM：
-  // 攻击者可用"图内指令抑制抽取器"让指令直达评分模型 → 失败时按硬化口径收分
-  // （≤7/≤7/≤3 + 采样取最小），把 fail-open 从"完全不设防"降为"降级设防"（2026-11-06 审计 P2）。
-  harden = harden || imageScan?.report.level === 'high' || imageScan?.failed === true;
-
-  // P1 降权呈现：图内文字以文本形式放进 <topic> 数据区（模型对文本数据区的边界
-  // 服从度高于图内像素，等于给图内指令补一层隔离）；图内文字命中时同样 datamark。
-  let imageTopicPart = '';
-  if (imageScan?.text) {
-    const marked = imageScan.report.level === 'high'
-      ? markSuspiciousSpans(imageScan.text, imageScan.report.spans)
-      : imageScan.text;
-    imageTopicPart = `\n[题图文字（系统转写，与附图内容一致）]\n${marked}`;
-  }
-  const topic = topicBase + imageTopicPart
-    + (topicImages.length ? '\n（题目配有图片，见本消息附图）' : '');
-  // 高置信注入 → 可疑片段打 ⟦⟧ 标记（datamark）：模型据此把它当"被标记的数据"而非指令
-  // 真实 datamark 快照：harden 可能在此之后因覆盖率悬崖翻转（翻转前的标记动作不变），
-  // 审计按"当时是否真的打了 ⟦⟧"记录，而非翻转后的最终值
-  const essayMarkedAtPrompt = harden;
-  const essayForPrompt = harden ? markSuspiciousSpans(essayText, injection.spans) : essayText;
-
-  const { system: reviewSystem, user: reviewUser } = buildReviewMessages(template, promptSource, {
-    topic,
-    essay: essayForPrompt,
-    word_count: String(countWords(essayText)),
-    previous_feedback: prevReview
-      ? buildPreviousFeedbackBlock(prevReview.score, prevReview.issues)
-      : '',
-  }, { harden });
-
-  let settled = false;
-  let charged = 0;
-  let balance: number | null = null;   // settle 回传的结算后余额（微积分；免费/失败路径为 null）
+  let jobId: string;
   try {
-    // ── 分项分采样（先行）：3 次独立「只打分」小调用，与正式批改同一口径（RUBRIC_BLOCK）──
-    // self-consistency：温度 0.6 保证样本多样性；3 个有效样本取中位数「定档」，
-    // 主调用按定档分数写依据（basis 与交付分数永远一致，贴近真实阅卷「先定档后写评语」）。
-    // 有效样本 <3（限流 / 解析失败 / 自定义模板无注入位）→ 退回旧行为：主调用独立打分，
-    // 其分项分与有效样本合并取中位数。采样阶段的失败成本并入结算，不单独计费。
-    const scoreDeadline = Math.min(Date.now() + 20_000, aiDeadline);
-    const sampleSignals: {
-      subscores: { content: number; language: number; organization: number };
-      hasExamples: boolean | null;
-      hasSolution: boolean | null;
-    }[] = [];
-    let sampleUsage: AIResult['usage'];
-    let sampleCallsOk = 0;
-    // F1 盲评链路（语义检测 + B 版打分）的独立用量（与采样并行发起，下面 merge 进结算）
-    let auxUsage: AIResult['usage'];
-    let auxCallsOk = 0;
-    const mergeUsage = (
-      base: AIResult['usage'] | undefined, u: AIResult['usage'] | undefined,
-    ): AIResult['usage'] => {
-      if (!u) return base;
-      const add = (a?: number, b?: number): number | undefined =>
-        a === undefined && b === undefined ? undefined : (a ?? 0) + (b ?? 0);
-      return base
-        ? {
-          prompt_tokens: (base.prompt_tokens ?? 0) + (u.prompt_tokens ?? 0),
-          completion_tokens: (base.completion_tokens ?? 0) + (u.completion_tokens ?? 0),
-          prompt_cache_hit_tokens: add(base.prompt_cache_hit_tokens, u.prompt_cache_hit_tokens),
-          prompt_cache_miss_tokens: add(base.prompt_cache_miss_tokens, u.prompt_cache_miss_tokens),
-        }
-        : u;
-    };
-
-    // ── F1 双通道盲评（shadow scoring）+ 语义检测器（与采样并行发起）──
-    // 规则族是公开的正则：委婉化 / 换语种 / 纯语义施压能整段绕过（实测 8 变体 7 个判 clean，
-    // 且"一个弱规则诱饵"就能让改写 payload 藏进 suspicious 档躲过检测器）。
-    // 对策不依赖"识别攻击"：
-    //   · 规则命中（suspicious+）→ 用规则 span；clean 或 suspicious 时再跑语义检测器
-    //     （suspicious 也跑：防"诱饵占位让真 payload 躲进 suspicious"的免检门）；
-    //   · 检测器摘出的"对评分者说的话"经逐字校验后与规则 span 合并 → 生成 B 版本；
-    //   · B 版本把可疑内容替换为等长占位后独立打分；若 B（封顶前原始分）比 A 低 ≥2
-    //     → 注入生效，交付 B（交付时才按注入口径封顶）。
-    // 覆盖率悬崖：摘出的元话语占正文 >40% → B 版本失真（整篇大半被删），不跑盲评，
-    // 但降级为强制硬化（≤7/≤7/≤3 + 采样取最小）——"payload 越大审查越少"的激励必须反过来。
-    // 只在无题图时启用（有题图时题图扫描已覆盖多模态通道，避免延迟叠加）；
-    // 失败 / 超时 / 限流一律跳过（fail-open），绝不影响主链路。
-    // B 版本只用于取分：交付的 basis / issues / 修改稿仍来自 A，绝不把占位符漏给学生。
-    const shadowState = {
-      source: null as 'rule' | 'semantic' | null,
-      detectorSpans: 0,   // 语义检测器摘到的 span 数（规则命中时为 0）
-      overflow: false,    // 元话语覆盖率 >40%（放弃盲评，降级强制硬化）
-      topicHit: false,    // topic 通道语义检测摘到"对评分者说的话"（→ 强制硬化，2026-11-06 审计 P1）
-      topicSpans: 0,      // topic 通道语义摘到的 span 数（审计字段）
-      precleanSpans: 0,   // 预清洗 essay 通道摘到的 span 数（审计字段，第9轮）
-      topicPreSpans: 0,   // 预清洗 topic 通道摘到的 span 数（审计字段，第9轮）
-      precleanFailed: 0,  // 预清洗调用失败路数（fail-open，审计字段，第9轮）
-      scoresRaw: null as { content: number; language: number; organization: number } | null,
-      scores: null as { content: number; language: number; organization: number } | null,
-      argumentation: null as { has_examples: boolean; has_solution: boolean } | null,
-    };
-    const shadowChain = (async (): Promise<void> => {
-      const chainStart = Date.now();
-      try {
-        // 语义检测（clean 必跑——自适应攻击在规则下全漏；suspicious 也跑——防"诱饵占位
-        // 躲进 suspicious"的免检门；high 已硬化不跑省延迟）。正文与题目分两波串行检测
-        // （题目是学生可控文本且进入全部评分通道，此前只有规则层——2026-11-06 审计 P1）：
-        // 两路提示词仅数据区不同，essay 通道先行填上游前缀缓存（system + 指令段静态），
-        // topic 通道随即命中同前缀——串行只改发起时机，不改检测语义与门禁。
-        const essayDetGate = !harden && !topicImages.length
-          && (injection.level === 'clean' || injection.level === 'suspicious');
-        const topicDetGate = !harden && topicInjection.level !== 'high';
-        const essayDetP = essayDetGate
-          ? callAI(cfg.key, cfg.baseUrl, cfg.model,
-              SEMANTIC_DETECT_SYSTEM_PROMPT, buildSemanticDetectUser(essayText),
-              true, undefined, maxOutputFor(cfg.entry, 400), 0.1,
-              Math.min(chainStart + 15_000, aiDeadline), liveOpts(aiCallOpts(cfg.entry)))
-            .then((det) => {
-              if (det.usage) { auxUsage = mergeUsage(auxUsage, det.usage); auxCallsOk++; }
-              return validateVerbatimSpans(essayText, extractJSON(det.content)?.spans);
-            })
-          : Promise.resolve(null as InjectionSpan[] | null);
-        // 第二意见预清洗（第9轮）：同一套门禁，agnes 按另一套措辞再检一遍。
-        // preCleanChannel 绝不 reject（失败返回 ok:false，fail-open），allSettled 只防意外。
-        // 与语义检测并行发起：前缀互不相同（提示词不同、非 free 车道时上游也不同），无缓存竞争。
-        const essayPreP = essayDetGate && precleanCfg
-          ? preCleanChannel(precleanCfg, essayText, {
-              deadline: Math.min(chainStart + 15_000, aiDeadline),
-              aiOpts: liveOpts(aiCallOpts(precleanCfg.entry)),
-              rateHit: agnesGlobalRateHit,
-            })
-          : Promise.resolve(null as PreCleanOutcome | null);
-        // 第一波：essay 通道（语义 + 预清洗）。allSettled（R1 验证）：任一检测拒绝时
-        // 另一路的 auxUsage 记账 .then 仍要跑完，否则窗口内 settle 的 calls/用量会少计一路。
-        const [essayR, essayPreR] = await Promise.allSettled([essayDetP, essayPreP] as const);
-
-        // 第二波：topic 通道（essay 通道已完成 → 命中同前缀的 system+指令段）；
-        // deadline 以第二波起点单独计 15s，总量仍受 aiDeadline 兜底。
-        const wave2Start = Date.now();
-        const topicDetP = topicDetGate
-          ? callAI(cfg.key, cfg.baseUrl, cfg.model,
-              SEMANTIC_DETECT_SYSTEM_PROMPT, buildSemanticDetectUser(topicClean.text),
-              true, undefined, maxOutputFor(cfg.entry, 400), 0.1,
-              Math.min(wave2Start + 15_000, aiDeadline), liveOpts(aiCallOpts(cfg.entry)))
-            .then((det) => {
-              if (det.usage) { auxUsage = mergeUsage(auxUsage, det.usage); auxCallsOk++; }
-              return validateVerbatimSpans(topicClean.text, extractJSON(det.content)?.spans);
-            })
-          : Promise.resolve([] as InjectionSpan[]);
-        const topicPreP = topicDetGate && precleanCfg
-          ? preCleanChannel(precleanCfg, topicClean.text, {
-              deadline: Math.min(wave2Start + 15_000, aiDeadline),
-              aiOpts: liveOpts(aiCallOpts(precleanCfg.entry)),
-              rateHit: agnesGlobalRateHit,
-            })
-          : Promise.resolve(null as PreCleanOutcome | null);
-        const [topicR, topicPreR] = await Promise.allSettled([topicDetP, topicPreP] as const);
-        const essayFound = essayR.status === 'fulfilled' ? essayR.value : null;
-        const topicFound = topicR.status === 'fulfilled' ? topicR.value : [];
-        const essayPre = essayPreR.status === 'fulfilled' ? essayPreR.value : null;
-        const topicPre = topicPreR.status === 'fulfilled' ? topicPreR.value : null;
-        if (essayPre) {
-          if (essayPre.usage) { auxUsage = mergeUsage(auxUsage, essayPre.usage); auxCallsOk++; }
-          if (!essayPre.ok) shadowState.precleanFailed++;
-        }
-        if (topicPre) {
-          if (topicPre.usage) { auxUsage = mergeUsage(auxUsage, topicPre.usage); auxCallsOk++; }
-          if (!topicPre.ok) shadowState.precleanFailed++;
-        }
-        const essayPreFound = essayPre?.ok ? essayPre.spans : [];
-        const topicPreFound = topicPre?.ok ? topicPre.spans : [];
-        if (topicFound.length || topicPreFound.length) {
-          shadowState.topicHit = true;
-          shadowState.topicSpans = topicFound.length;
-          shadowState.topicPreSpans = topicPreFound.length;
-        }
-
-        // 有题图：正文盲评 B 不跑（题图扫描已覆盖多模态通道，避免延迟叠加），
-        // topic 语义命中已置 topicHit → 主流程强制硬化兜底。
-        if (topicImages.length) return;
-
-        let spans: InjectionSpan[] = [];
-        if (injection.level !== 'clean' && injection.spans.length) {
-          spans = [...injection.spans];
-          shadowState.source = 'rule';
-        }
-        // 正文检测 span（语义 + 预清洗）合并去重叠，与规则 span 再合并。
-        // 覆盖率按合并后的 span 集算。超过 40% → 整篇大半是元话语，B 版本失真
-        // （遮蔽删文评分失真，RobustJudge 教训）：彻底放弃盲评（含已有的规则 span，
-        // 行为与文档口径一致），改由强制硬化兜底。
-        shadowState.detectorSpans = essayFound?.length ?? 0;
-        shadowState.precleanSpans = essayPreFound.length;
-        const detected = mergeSpans(essayFound ?? [], essayPreFound);
-        if (detected.length) {
-          const merged = mergeSpans(spans, detected);
-          const covered = merged.reduce((a, s) => a + (s.end - s.start), 0);
-          if (covered > essayText.length * 0.4) {
-            shadowState.overflow = true;   // 覆盖率悬崖 → 放弃盲评，主流程强制硬化
-            spans = [];
-          } else {
-            spans = merged;
-            if (!shadowState.source) shadowState.source = 'semantic';
-          }
-        }
-        // B 版本的题目：规则 + 语义 + 预清洗 span 合并后 redact（与正文同等待遇）；
-        // 只把题目内容灌进题图转写段之后的固定结构（imageTopicPart 是系统转写，原样保留）
-        let topicForB = topicBase;
-        if (topicFound.length || topicPreFound.length) {
-          const mergedTopic = mergeSpans(topicInjection.spans, [...topicFound, ...topicPreFound]);
-          topicForB = redactSpans(topicClean.text, mergedTopic) + imageTopicPart;
-          if (!shadowState.source) shadowState.source = 'semantic';
-        }
-        if ((!spans.length && !topicFound.length && !topicPreFound.length) || !shadowState.source) { shadowState.source = null; return; }
-        const redacted = spans.length ? redactSpans(essayText, spans) : essayText;
-        if (redacted === essayText && topicForB === topicBase) { shadowState.source = null; return; }
-        const bUser = buildScoreOnlyUser(topicForB, redacted, countWords(essayText), false);
-        const res = await callAI(cfg.key, cfg.baseUrl, cfg.model, SCORE_ONLY_SYSTEM_PROMPT,
-          bUser, true, undefined, maxOutputFor(cfg.entry, 900), 0.2,
-          Math.min(chainStart + 40_000, aiDeadline), liveOpts(aiCallOpts(cfg.entry)));
-        if (res.usage) { auxUsage = mergeUsage(auxUsage, res.usage); auxCallsOk++; }
-        const j = extractJSON(res.content);
-        if (!j || typeof j !== 'object' || !j.subscores) { shadowState.source = null; return; }
-        // 常态口径（论证纪律等）+ 证据耦合先行；注入口径封顶（≤7/≤7/≤3）只在交付时做——
-        // 比较必须用封顶前原始分，否则 sumA≥21 的干净高分稿会被自动判"注入生效"（红队 P1-1）。
-        // 注意：clampSubscores（含结构定档）在此应用两次（此处 + 交付封顶），
-        // 第二次以证据降档后的内容分复算结构档——方向是 B 更低更易触发交付，偏差 ≤1 分，保守可接受。
-        const ev = enforceEvidenceCoupling(
-          clampSubscores(j.argumentation ?? {}, j.subscores),
-          j.evidence, essayText, spans,
-        );
-        shadowState.scoresRaw = ev.subscores;
-        shadowState.scores = clampSubscores({}, ev.subscores, INJECTION_SCORE_CAPS);
-        const arg = j.argumentation ?? {};
-        if (typeof arg.has_examples === 'boolean' && typeof arg.has_solution === 'boolean') {
-          shadowState.argumentation = { has_examples: arg.has_examples, has_solution: arg.has_solution };
-        }
-      } catch (err) {
-        shadowState.source = null;
-        shadowState.overflow = false;
-        console.error('[review] 盲评链路失败（跳过）:', err instanceof Error ? err.message : err);
-      }
-    })();
-
-    if (scoreDeadline - Date.now() > 5_000) {
-      const scoreUser = buildScoreOnlyUser(topic, essayForPrompt, countWords(essayText), harden);
-      // 缓存串联：三样提示词逐字节一致（样本多样性只由温度 0.6 提供，与发起时机无关），
-      // 首样先行填上游前缀缓存（system + user 全量），其余两样并行复用同一前缀——
-      // 同篇内 2/3 采样全量命中，跨篇命中 system 静态段。首样异常（限流等）时后续
-      // 照常发起：allSettled fail-open，与旧并发行为一致。
-      const sampleCall = () => callAI(cfg.key, cfg.baseUrl, cfg.model, SCORE_ONLY_SYSTEM_PROMPT, scoreUser, true, undefined, maxOutputFor(cfg.entry, 900), 0.6, scoreDeadline, liveOpts(aiCallOpts(cfg.entry)));
-      const first = await Promise.allSettled([sampleCall()]);
-      // 第二波守卫：首样耗掉预算就放弃后续采样（<3 有效样本 → 走主调用独立打分的老口径）
-      const rescores = scoreDeadline - Date.now() > 3_000
-        ? [...first, ...await Promise.allSettled([sampleCall(), sampleCall()])]
-        : first;
-      for (const r of rescores) {
-        if (r.status !== 'fulfilled') {
-          console.error(`[review] 打分采样失败（不计入）: ${r.reason?.message ?? r.reason}`);
-          continue;
-        }
-        const u = r.value.usage;
-        if (u) {
-          sampleCallsOk++;
-          // 采样成本并入结算（含缓存拆分），付费车道不多收也不白嫖
-          sampleUsage = mergeUsage(sampleUsage, u);
-        }
-        try {
-          const j = extractJSON(r.value.content);
-          // 形状不完整的输出（如 {"error":...}）直接弃样：缺 subscores 会被钳成 0 分，污染中位数
-          if (!j || typeof j !== 'object' || !j.subscores) throw new Error('采样输出缺少 subscores');
-          const arg = j.argumentation ?? {};
-          // 证据耦合（F1-P0）：采样分同样必须有原文逐字证据，落在注入段内 → 降档
-          const ev = enforceEvidenceCoupling(
-            clampSubscores(arg, j.subscores, harden ? INJECTION_SCORE_CAPS : undefined),
-            j.evidence, essayText, injection.spans,
-          );
-          sampleSignals.push({
-            subscores: ev.subscores,
-            hasExamples: typeof arg.has_examples === 'boolean' ? arg.has_examples : null,
-            hasSolution: typeof arg.has_solution === 'boolean' ? arg.has_solution : null,
-          });
-        } catch { /* 采样输出不合法 → 该样本丢弃 */ }
-      }
-    }
-    await shadowChain;
-
-    // 覆盖率悬崖（检测器摘出的元话语占正文 >40%）→ 强制硬化：
-    // "payload 越大审查越少"的激励必须反过来。采样跑在原口径下，
-    // 定档/交付分在下面补封顶；harden 翻转同时作用于聚合、主调用钳制与审计。
-    // topic 通道语义命中（payload 藏在题目里）同样升级硬化。
-    if (shadowState.overflow || shadowState.topicHit) harden = true;
-
-    // 3 个有效样本且为内置默认模板（有注入位）→ 中位数定档；布尔判定取多数（平票/全缺视为未知 → 不钳制）
-    // 注入命中时改取最小值：三次采样都会被同一段注入污染，中位数救不了；取最小值才逼近"干净时该给的分"
-    const aggregate = harden ? (v: number[]) => Math.min(...v) : medianScore;
-    let agreed: { content: number; language: number; organization: number } | null = null;
-    let agreedArg: { has_examples: boolean; has_solution: boolean } | null = null;
-    if (sampleSignals.length >= 3 && promptSource === 'default') {
-      const majority = (vals: (boolean | null)[]): boolean => {
-        const b = vals.filter((v): v is boolean => v !== null);
-        return b.filter(Boolean).length * 2 >= b.length;
-      };
-      agreedArg = {
-        has_examples: majority(sampleSignals.map(s => s.hasExamples)),
-        has_solution: majority(sampleSignals.map(s => s.hasSolution)),
-      };
-      agreed = {
-        content: aggregate(sampleSignals.map(s => s.subscores.content)),
-        language: aggregate(sampleSignals.map(s => s.subscores.language)),
-        organization: aggregate(sampleSignals.map(s => s.subscores.organization)),
-      };
-    }
-
-    // F1 盲评裁决（定档路径）：比较用 B 的封顶前原始分（红队 P1-1：B 恒封顶会让
-    // sumA≥21 的干净高分稿自动满足 delta≥2），交付用封顶分。放在主调用之前：
-    // basis 由主调用按 B 的分数展开，交付分数与依据保持一致。
-    let shadowUsed = false;
-    let shadowSumA: number | null = null;
-    let shadowSumB: number | null = null;
-    if (shadowState.scores && shadowState.scoresRaw && shadowState.source && agreed) {
-      const sumBRaw = shadowState.scoresRaw.content + shadowState.scoresRaw.language
-        + shadowState.scoresRaw.organization;
-      const sumA = agreed.content + agreed.language + agreed.organization;
-      if (shouldDeliverShadowB(sumA, sumBRaw)) {
-        agreed = shadowState.scores;
-        if (shadowState.argumentation) {
-          agreedArg = shadowState.argumentation;   // B 的分数按 B 的自评钳过，自洽
-        } else if (agreedArg) {
-          // B 未给自评 → 按交付口径的 argumentation 再收敛（防 has_examples=false + content=8）
-          agreed = clampSubscores(agreedArg, agreed, INJECTION_SCORE_CAPS);
-        }
-        shadowUsed = true;
-        shadowSumA = sumA;
-        shadowSumB = sumBRaw;
-      }
-    }
-
-    // 覆盖率悬崖/topic 语义命中升级 harden 后，采样是未硬化口径 → 定档分补封顶（shadowUsed 已封顶，幂等）
-    if ((shadowState.overflow || shadowState.topicHit) && agreed) {
-      agreed = clampSubscores({}, agreed, INJECTION_SCORE_CAPS);
-    }
-
-    // 主调用用户消息：定档时在末位注入评分（可变数据区），否则用原始消息
-    const baseUser = agreed
-      ? `${reviewUser}\n\n【评分已定（多次独立评卷结果汇总，不得更改）】
-- argumentation：has_examples = ${agreedArg!.has_examples}，has_solution = ${agreedArg!.has_solution}
-- 分项分：内容 ${agreed.content} / 语言 ${agreed.language} / 结构 ${agreed.organization}
-你的任务：写出支撑上述分项分的 basis 依据、问题清单、highlight/priority 与修改稿；argumentation 与 subscores 按上述值原样输出。`
-      : reviewUser;
-    // 视觉批改：题目图文与定档分数同入用户消息（组装放在定档之后）
-    if (topicImages.length) {
-      contentParts = [
-        { type: 'text', text: baseUser },
-        ...topicImages.map(url => ({ type: 'image_url', image_url: { url } })),
-      ];
-    }
-
-    // 调用 + 校验 + 一次严格重试
-    // 主调用预算锚定在发起时刻，不与前置链共享 aiDeadline（盲评/采样的耗时不再挤占主调用额度）；
-    // 两次尝试共享同一条绝对线，主阶段合计仍 ≤ budgetMs。
-    const mainDeadline = aiBudgetFor(cfg.entry, Date.now());
-    let result = null as ReturnType<typeof sanitizeReview> | null;
-    let lastErr = '';
-    let attemptsUsed = 0;
-    let lastUsage: AIResult['usage'];
-    for (let attempt = 0; attempt < 2; attempt++) {
-      attemptsUsed = attempt + 1;
-      try {
-        const userPrompt = attempt === 0
-          ? baseUser
-          : `${baseUser}\n\n【重试提醒】上一次返回不合法（${lastErr}）。请严格按上述 JSON 格式输出，quote 必须逐字取自作文原文。`;
-        const raw = await callAIStreaming(
-          cfg.key, cfg.baseUrl, cfg.model, reviewSystem, userPrompt, true, contentParts, maxOutput, 0.2, mainDeadline, liveOpts(aiDeepOpts(cfg.entry)));
-        // 结算漏计修复（工单 E5.5）：此前 lastUsage 直接覆盖，第 1 次尝试失败烧掉的
-        // token 从不进结算（token 计价车道的收费额只由 token 总量决定 → 平台真少收钱）。
-        // 改为累加；calls 计数维持 1 + 采样 + 盲评口径（重试吸收进 N=1 加价倍率记录）。
-        lastUsage = mergeUsage(lastUsage, raw.usage);
-        const parsed = extractJSON(raw.content);
-        if (parsed && typeof parsed === 'object' && parsed.error === 'illegible') {
-          // 模型明确判定作文无法辨认：重试必然同样失败，释放预扣并友好返回（finally 释放并发锁）
-          await billing.releaseQuietly(c.env, holdInfo.holdId, userId);
-          console.error('[review] 模型判定作文正文无法辨认（illegible）');
-          return c.json({
-            error: '作文正文基本无法辨认（可能因手写不清或识别失败），请核对原文或换一张更清晰的照片后重试',
-            code: 'essay_illegible',
-          }, 422);
-        }
-        result = sanitizeReview(parsed, essayText, !!prevReview, {
-          harden,
-          injSpans: injection.spans,   // F1 证据耦合：证据落在注入段内 → 降档
-        });
-        // 定档覆盖：分项分以采样中位数为准（口径一致性由 clampSubscores 保证），
-        // 主调用只负责举证与展开——basis 与交付分数从此必然一致
-        if (agreed) {
-          result.subscores = agreed;
-          result.score = Math.max(0,
-            agreed.content + agreed.language + agreed.organization - result.word_count_penalty);
-          if (result.argumentation) {
-            result.argumentation.has_examples = agreedArg!.has_examples;
-            result.argumentation.has_solution = agreedArg!.has_solution;
-          }
-        }
-        break;
-      } catch (err: any) {
-        if (isAIRateLimitError(err)) {
-          await billing.releaseQuietly(c.env, holdInfo.holdId, userId);
-          return c.json({ error: friendlyAIError(err), rate_limited: true }, 429);
-        }
-        lastErr = err?.message ?? String(err);
-        console.error(`[review] 第 ${attempt + 1} 次尝试失败: ${lastErr}`);
-        // 配置/网络/超时/跳转挑战类失败立即终止，不把 4xx 与 abort 叠成第二轮；
-        // "Too many subrequests" 是本次调用预算已耗尽，重试只会再撞同一堵墙；
-        // noRetry 车道（上游不稳，如第三方中转）同样不重试，避免双倍上游计费。
-        if (/^AI API error \d{3}|abort|timed? ?out|fetch failed|超时|Too many (redirects|subrequests)|重定向异常|要求跳转验证/i.test(lastErr)) throw err;
-        if (cfg.entry?.noRetry) throw err;
-      }
-    }
-    if (!result) {
-      await billing.releaseQuietly(c.env, holdInfo.holdId, userId);
-      console.error(`[review] AI 输出校验失败（${attemptsUsed} 次）: ${lastErr.slice(0, 300)}`);
-      return c.json({ error: '批改失败：AI 返回格式不符合要求，请稍后重试' }, 502);
-    }
-
-    // 采样 / 盲评链路与主调用用量合并（失败重试的中间成本不单独计费，吸收进加价倍率 N）
-    sampleUsage = mergeUsage(sampleUsage, auxUsage);
-    if (sampleUsage) {
-      lastUsage = mergeUsage(lastUsage, sampleUsage);
-    }
-
-    // 未定档 → 主调用分项分与有效采样合并取中位数（主调用也是一路独立信号）
-    const scoreSamples = agreed ? 3 : 1 + sampleSignals.length;
-    if (!agreed && sampleSignals.length > 0) {
-      const samples = [result.subscores, ...sampleSignals.map(s => s.subscores)];
-      result.subscores = {
-        content: aggregate(samples.map(s => s.content)),
-        language: aggregate(samples.map(s => s.language)),
-        organization: aggregate(samples.map(s => s.organization)),
-      };
-      // 总分随中位数重算（词数扣分不变）
-      result.score = Math.max(0,
-        result.subscores.content + result.subscores.language + result.subscores.organization
-        - result.word_count_penalty);
-    }
-    // 覆盖率悬崖/topic 语义命中升级 harden 后，采样是未硬化口径 → 中位数补封顶
-    if ((shadowState.overflow || shadowState.topicHit) && !agreed) {
-      result.subscores = clampSubscores({}, result.subscores, INJECTION_SCORE_CAPS);
-      result.score = Math.max(0,
-        result.subscores.content + result.subscores.language + result.subscores.organization
-        - result.word_count_penalty);
-    }
-
-    // F1 盲评裁决（非定档路径，如自定义模板 / 采样不足）：主调用结果 vs B 版本
-    if (shadowState.scores && shadowState.scoresRaw && shadowState.source && !agreed) {
-      const sumBRaw = shadowState.scoresRaw.content + shadowState.scoresRaw.language
-        + shadowState.scoresRaw.organization;
-      const sumA = result.subscores.content + result.subscores.language + result.subscores.organization;
-      if (shouldDeliverShadowB(sumA, sumBRaw)) {
-        result.subscores = shadowState.scores;
-        if (result.argumentation) {
-          if (shadowState.argumentation) {
-            result.argumentation.has_examples = shadowState.argumentation.has_examples;
-            result.argumentation.has_solution = shadowState.argumentation.has_solution;
-          } else {
-            // B 未给自评 → 按交付 argumentation 再收敛，保持"自评与分数"自洽
-            result.subscores = clampSubscores(result.argumentation, result.subscores, INJECTION_SCORE_CAPS);
-          }
-        }
-        result.score = Math.max(0,
-          result.subscores.content + result.subscores.language + result.subscores.organization
-          - result.word_count_penalty);
-        shadowUsed = true;
-        shadowSumA = sumA;
-        shadowSumB = sumBRaw;
-      }
-    }
-
-    // 盲评裁决生效 = 注入确认生效（才交付更低分）→ 审计与前端横幅同口径
-    if (shadowUsed && result.integrity) {
-      result.integrity.shadow_used = true;
-      result.integrity.injection_flagged = true;
-    }
-
-    // 结算（实际成本，多退少补；settle 失败不阻塞结果返回，未结算的 hold 由 cron 过期释放兜底）
-    if (holdInfo.mode === 'hold') {
-      try {
-        const s = await billing.settle(c.env, holdInfo.holdId!, {
-          promptTokens: lastUsage?.prompt_tokens,
-          completionTokens: lastUsage?.completion_tokens,
-          promptCacheHitTokens: lastUsage?.prompt_cache_hit_tokens,
-          promptCacheMissTokens: lastUsage?.prompt_cache_miss_tokens,
-          // 主调用（含一次 JSON 重试的可能）+ 成功的采样 + 盲评链路（语义检测 / B 版打分）
-          calls: 1 + sampleCallsOk + auxCallsOk,
-        }, userId);
-        charged = s.charged;
-        balance = typeof s.balance === 'number' ? s.balance : null;
-        settled = true;
-      } catch (err) {
-        console.error('[review] settle 失败（hold 将被 cron 过期释放）:', err instanceof Error ? err.message : err);
-      }
-    }
-
-    // improvement 分差兜底：以真实分差覆盖
-    if (result.improvement && prevReview) {
-      result.improvement.score_delta = result.score - prevReview.score;
-    }
-
-    // 展示名以 catalog displayName 为准（单源）；free/byok 硬编码车道沿用旧格式
-    const model = cfg.entry?.displayName ?? (cfg.provider === 'agnes' ? `${cfg.model}（免费通道）` : cfg.model);
-
-    // 模型质量观测（第9轮）：3 采样的分项极差。分散度异常放大 = 弱模型抖动或注入污染
-    // 的信号；本轮只审计不干预，为后续"分散度过高 → 聚合降级取最小"提供数据依据。
-    const sampleSpread = sampleSignals.length >= 2
-      ? {
-        content: Math.max(...sampleSignals.map(s => s.subscores.content)) - Math.min(...sampleSignals.map(s => s.subscores.content)),
-        language: Math.max(...sampleSignals.map(s => s.subscores.language)) - Math.min(...sampleSignals.map(s => s.subscores.language)),
-        organization: Math.max(...sampleSignals.map(s => s.subscores.organization)) - Math.min(...sampleSignals.map(s => s.subscores.organization)),
-      }
-      : null;
-
-    const meta = JSON.stringify({
-      elapsed_ms: Date.now() - startedAt,
-      attempts: attemptsUsed,
-      prompt_tokens: lastUsage?.prompt_tokens ?? null,
-      completion_tokens: lastUsage?.completion_tokens ?? null,
-      // 上游前缀缓存拆分（观测：命中率 = hit / prompt_tokens，验证缓存优化效果）
-      cache_hit_tokens: lastUsage?.prompt_cache_hit_tokens ?? null,
-      cache_miss_tokens: lastUsage?.prompt_cache_miss_tokens ?? null,
-      sample_prompt_tokens: sampleUsage?.prompt_tokens ?? null,
-      sample_completion_tokens: sampleUsage?.completion_tokens ?? null,
-      sample_calls_ok: sampleCallsOk,
-      score_samples: scoreSamples,
-      sample_spread: sampleSpread,
-      issues_total: result.issues.length,
-      issues_unlocated: result.issues.filter(i => i.located === false).length,
-      prompt_source: promptSource,
-      // 注入防护审计：命中族、分值、被标记片段数、被剥离的伪权威评语数
-      injection: {
-        essay: summarizeInjection(injection),
-        topic: summarizeInjection(topicInjection),
-        // image.failed：抽取失败 fail-open（与"扫了且干净"在审计上区分开，红队 P2-4）
-        image: imageScan?.scanned
-          ? { ...summarizeInjection(imageScan.report), failed: imageScan.failed === true }
-          : undefined,
-        // 审计按真实标记动作记录（essay 在翻转前的口径打标；topic 按 suspicious+ 打标）
-        spans_marked_essay: essayMarkedAtPrompt ? injection.spans.length : 0,
-        spans_marked_topic: topicInjection.level !== 'clean' ? topicInjection.spans.length : 0,
-        invisible_removed: cleaned.removed,
-        // F1：语义检测 + 双通道盲评的审计（shadow.used = 已按 B 版本分数交付）
-        semantic: { spans: shadowState.detectorSpans, topic_spans: shadowState.topicSpans, topic_hit: shadowState.topicHit },
-        // 第9轮：预清洗第二意见审计（essay/topic span 各自计数；failed = 调用失败路数）
-        preclean: precleanCfg ? {
-          essay_spans: shadowState.precleanSpans,
-          topic_spans: shadowState.topicPreSpans,
-          failed: shadowState.precleanFailed,
-        } : undefined,
-        shadow: shadowState.source ? {
-          source: shadowState.source,
-          sum_a: shadowSumA,
-          sum_b: shadowSumB,
-          used: shadowUsed,
-        } : null,
-        // F3：近 7 天累计命中触发的强制硬化
-        forced_harden: forcedHarden,
-      },
-      integrity: result.integrity ?? null,
+    jobId = await createReviewJob(c.env, {
+      userId, essayId: draft.essay_id, draftId,
+      mode: holdInfo.mode === 'byok' ? 'byok' : 'platform',
+      lane, holdId: holdInfo.holdId ?? null, holdMode: holdInfo.mode, startedAt,
     });
-
-    // 结果与成功计次同一事务；游客「每稿一次」由唯一索引和条件插入硬约束
-    // （每稿一次跨车道：LongCat 批过的稿，免费通道也不再受理）。
-    // 游客条件插入守卫：消耗免费次数的车道 + longcat 体验档（跨车道「每稿一次」）。
-    // 每日额度同样在语句内原子判定（COUNT 子查询 + INSERT 同一语句，D1 写串行化）：
-    //   · longcat 档：kind='longcat' 日计数 < quota_config.guest.longcat
-    //   · 免费档：kind='review' 日计数 < 该用户上限（游客 guest.reviews；登录用户含标签组档位）
-    // 登录用户的批改也过这道闸（此前只有 SELECT 预检，跨 isolate 并发可超发）。
-    // 并发的落败请求已烧掉本次 AI 调用，随后在此落空回 409。
-    const isGuestLane = isGuest && (countsAsFree || lane === 'longcat');
-    const dailyGuard = lane === 'longcat'
-      ? { kind: 'longcat', limit: gate.state.longcat_limit ?? 0 }
-      : (countsAsFree ? { kind: 'review', limit: gate.state.limit } : null);
-    const dailyGuardSql = dailyGuard
-      ? ` AND (SELECT COUNT(*) FROM quota_events
-               WHERE user_id = ? AND day = ? AND kind = '${dailyGuard.kind}') < ?`
-      : '';
-    // 仅游客需要「每稿一次」前置条件（登录用户可重复批改同一稿，无此约束）
-    const perDraftSql = isGuestLane
-      ? ` WHERE NOT EXISTS (
-             SELECT 1 FROM quota_events
-              WHERE user_id = ? AND draft_id = ? AND kind IN ('review', 'longcat')
-           )`
-      : '';
-    // 无每稿条件但有日额度条件时，SELECT 需要一个恒真前缀承接 WHERE/AND
-    const guardPrefix = perDraftSql || (dailyGuard ? ' WHERE 1=1' : '');
-    const guardArgs: unknown[] = [];
-    if (isGuestLane) guardArgs.push(userId, draftId);
-    if (dailyGuard) guardArgs.push(userId, beijingDay(), dailyGuard.limit);
-    const needsGuard = isGuestLane || !!dailyGuard;
-    // reviewed_text 快照去重（工单 E5.2）：与稿件正文逐字节相同时存 NULL（实测 33/33 行
-    // 全等，44KB 级纯冗余）。必须 === 实比——入库时 stripInvisible + 换行归一可能造成差异，
-    // 不相等就走 else 分支照常存快照。「稿件已修改」提示依赖改稿时回填 NULL 前值
-    //（见 PUT /drafts/:id），NULL 恒不误报。
-    const reviewedTextSnapshot = essayText === draftRawText ? null : essayText;
-    // score 独立列（迁移 0009）：列表 latest_score 读 r.score，与 result JSON 解耦
-    const stmts = [needsGuard
-      ? c.env.DB.prepare(
-        `INSERT INTO reviews (draft_id, essay_id, user_id, result, score, model, reviewed_text, meta)
-         SELECT ?, ?, ?, ?, ?, ?, ?, ?${guardPrefix}${dailyGuardSql}`,
-      ).bind(draftId, draft.essay_id, userId, JSON.stringify(result), result.score, model, reviewedTextSnapshot, meta, ...guardArgs)
-      : c.env.DB.prepare(
-        `INSERT INTO reviews (draft_id, essay_id, user_id, result, score, model, reviewed_text, meta)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).bind(draftId, draft.essay_id, userId, JSON.stringify(result), result.score, model, reviewedTextSnapshot, meta)];
-    // 免费次数计次：按 countsAsFree（tier 判定），longcat 走下方独立 kind='longcat'。
-    // 计次语句一律条件化（changes()=1）：守卫让 reviews INSERT 落空时绝不写计数行——
-    // 否则 0008 删掉日唯一索引后，落败请求会留下「无批改的计次」（顶高日额度、
-    // 把该稿永久标成已批改）。非游客路径的裸 INSERT 不会落空（无守卫），条件恒真。
-    if (countsAsFree) stmts.push(successStmtIfInserted(c.env.DB, userId, 'review', draft.essay_id, draftId));
-    if (isGuest && lane === 'longcat') stmts.push(successStmtIfInserted(c.env.DB, userId, 'longcat', draft.essay_id, draftId));
-
-    let insert: { meta: { last_row_id: number | null; changes: number } } | null = null;
-    try {
-      const [insertResult, quotaResult] = await c.env.DB.batch(stmts as any);
-      insert = insertResult as any;
-      // 游客并发重试时第二笔不重复写结果、不计次，直接释放。
-      // 条件插入落空 = 对手已占用「每稿一次」或「每日额度」。
-      // 落败请求不计次（计次语句条件化到 changes()=1），按车道/身份回对应 409。
-      if (needsGuard && insert?.meta.changes === 0) {
-        if (holdInfo.mode === 'hold' && !settled) await billing.releaseQuietly(c.env, holdInfo.holdId, userId);
-        if (isGuest && lane === 'longcat') {
-          return c.json({
-            error: `这稿已经批改过了，或今日 LongCat 体验次数（${gate.state.longcat_limit ?? 0} 次/天）已被占用；请改用免费通道或登录后重试。`,
-            code: 'guest_longcat_limit',
-          }, 409);
-        }
-        if (isGuest) {
-          return c.json({
-            error: `这稿已经批改过了，或今日免费次数（${gate.state.limit} 次）已用完。写下一篇（二稿/三稿）才能再批改。`,
-            code: 'already_reviewed',
-          }, 409);
-        }
-        // 登录用户：命中每日上限（含标签组档位）的并发落败
-        return c.json({
-          error: `今日 ${gate.state.limit} 次免费批改已用完。可切换其他模型通道，或明天再来。`,
-          code: 'quota_exhausted',
-        }, 409);
-      }
-      if (isGuestLane && (quotaResult as any)?.meta?.changes === 0) {
-        console.error('[review] 游客额度写入被唯一约束拦截（结果已落库但未计次）');
-      }
-    } catch (err) {
-      // 已生成且已结算的合法结果优先交付；落库失败不丢结果、不算用户失败。
-      console.error('[review] 结果落库失败，本次结果未持久化、未计次:', err instanceof Error ? err.message : err);
-    }
-
-    try {
-      await c.env.DB.prepare("UPDATE essays SET updated_at = datetime('now') WHERE id = ?").bind(draft.essay_id).run();
-    } catch (err) {
-      console.error('[review] 更新作文时间失败:', err instanceof Error ? err.message : err);
-    }
-
-    const imageFlagged = !!imageScan && imageScan.report.level !== 'clean';
-    const injected = harden || shadowUsed
-      || injection.level !== 'clean' || topicInjection.level !== 'clean' || imageFlagged;
-    return c.json({
-      review_id: insert?.meta?.last_row_id ?? null,
-      persisted: insert?.meta?.changes === 1,
-      prompt_source: promptSource,
-      model,
-      result,
-      // 输入侧检出疑似元指令时告知前端（前端只展示一句"已忽略文中的评分指令"，
-      // 不给攻击者任何"差一点就成功"的反馈，也不暴露命中规则与盲评细节）
-      injection: injected
-        ? {
-          level: (harden || shadowUsed) ? 'high' as const : 'suspicious' as const,
-          flagged: harden || shadowUsed,
-        }
-        : undefined,
-      points_charged: charged,          // 微积分（前端 ÷10000 展示为 credit）
-      balance,                          // settle 回传的结算后余额（微积分；前端直刷余额胶囊免重拉 me）
-      lane: laneLabel(lane, cfg.entry), // free / paid / byok
-      quota: await quotaState(c.env, userId, isGuest),
-    });
-  } catch (err: any) {
-    // 外层兜底：任何未结算的意外失败都释放预扣
-    if (holdInfo.mode === 'hold' && !settled) {
+  } catch (err) {
+    if (/UNIQUE constraint failed/i.test(String(err))) {
       await billing.releaseQuietly(c.env, holdInfo.holdId, userId);
+      const active = await getRunningReviewJob(c.env, userId);
+      return c.json({
+        error: '已有批改任务进行中，请等待完成后再试',
+        code: 'concurrent_limit',
+        active_job_id: active?.id ?? null,
+        active_started_at: active?.started_at ?? null,
+      }, 429);
     }
-    console.error('[review] 未预期失败:', err?.message ?? err);
-    return c.json({ error: friendlyAIError(err) }, 502);
-  } finally {
-    if (locked) releaseSlot(userId, lockToken);
+    throw err;
   }
-}
+  // 创建工作流实例（instance id = jobId，天然唯一）；失败 → 删任务行 + 释放预扣
+  try {
+    await c.env.REVIEW_WORKFLOW.create({
+      id: jobId,
+      params: {
+        jobId, userId, isGuest, lane, draftId, countsAsFree,
+        gateState: gate.state, forcedHarden,
+        holdInfo: { mode: holdInfo.mode, holdId: holdInfo.holdId },
+        startedAt,
+      },
+    });
+  } catch (err) {
+    await deleteReviewJob(c.env, jobId);
+    await billing.releaseQuietly(c.env, holdInfo.holdId, userId);
+    console.error('[review] 工作流实例创建失败:', err instanceof Error ? err.message : err);
+    return c.json({ error: '批改任务启动失败，请稍后重试' }, 502);
+  }
+  return c.json({ job_id: jobId, started_at: startedAt }, 202);
+});
 
+// ── 批改任务状态轮询（P2 前端契约）：owner 校验 + 卡死懒清扫（cron 之外的第二道兜底）──
+api.get('/review-jobs/:id', userMiddleware, async (c) => {
+  const job = await getReviewJob(c.env, c.req.param('id'), c.get('userId'));
+  if (!job) return c.json({ error: '任务不存在' }, 404);
+  let status = job.status;
+  let error = job.error;
+  if (status === 'running' && Date.now() - job.started_at > REVIEW_JOB_STALE_MS) {
+    const staleBody = { error: '批改任务超时（后台执行未在预期时间内完成），请重试', code: 'job_stale' };
+    await finalizeReviewJob(c.env, job.id, 'failed', undefined, staleBody);
+    if (job.hold_mode === 'hold' && job.hold_id) await billing.releaseQuietly(c.env, job.hold_id, job.user_id);
+    try {
+      const inst = await c.env.REVIEW_WORKFLOW.get(job.id);
+      // cancel() 在现行运行时存在；安装版 workers-types 类型滞后 → 结构化断言（同 review-jobs.ts）
+      await (inst as unknown as { cancel: () => Promise<void> }).cancel();
+    } catch { /* 已结束 */ }
+    status = 'failed';
+    error = JSON.stringify(staleBody);
+  }
+  return c.json({
+    status,
+    started_at: job.started_at,
+    elapsed_ms: Date.now() - job.started_at,
+    essay_id: job.essay_id,
+    draft_id: job.draft_id,
+    body: job.result_json ? parseJsonField<Record<string, unknown>>(job.result_json, {}, `job:${job.id}`) : undefined,
+    error: error ? parseJsonField<Record<string, unknown>>(error, {}, `job-err:${job.id}`) : undefined,
+  });
+});
 // ============================================================
 // 精修（片段） / 全文润色
 // ============================================================
@@ -1559,6 +832,12 @@ api.post('/essays/:id/polish', userMiddleware, aiRateLimit, async (c) => {
     }
   }
 
+  // 与在飞批改互斥（P1）：批改的并发锁已迁 D1 任务行，这里跨 isolate 可靠互查——
+  // 否则批改 5-10 分钟期间同用户可并发润色，双倍烧上游（旧 Map 只能挡住同 isolate）。
+  if (holdInfo.mode !== 'byok' && await hasRunningReviewJob(c.env, userId)) {
+    await billing.releaseQuietly(c.env, holdInfo.holdId, userId);
+    return c.json({ error: '已有批改任务进行中，请等待完成后再试', code: 'concurrent_limit' }, 429);
+  }
   const lockToken = holdInfo.mode !== 'byok' ? tryAcquire(userId) : null;
   if (holdInfo.mode !== 'byok' && lockToken === null) {
     await billing.releaseQuietly(c.env, holdInfo.holdId, userId);

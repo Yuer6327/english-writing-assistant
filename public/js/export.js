@@ -7,7 +7,7 @@
 // （默认 PDF）与稿件范围 → 导出。
 // ============================================================
 
-import { toast } from './api.js?v=20261127a';
+import { toast } from './api.js?v=20261128b';
 import { buildPdfBlob } from './pdf-report.js?v=20261127a';
 import { buildDocxBlob } from './word-report.js?v=20261127a';
 

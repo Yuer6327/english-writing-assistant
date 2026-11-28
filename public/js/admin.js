@@ -11,7 +11,7 @@
 // 地址契约见 docs/ADMIN-CONFIG.md §3.2 / §4.4 / §5.1。
 // ============================================================
 
-import { api, toast, requireAuth, escapeHtml, formatBeijingTime } from './api.js?v=20261127a';
+import { api, toast, requireAuth, escapeHtml, formatBeijingTime } from './api.js?v=20261128b';
 
 let generation = 0;
 

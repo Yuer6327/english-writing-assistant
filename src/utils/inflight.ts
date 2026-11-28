@@ -28,3 +28,10 @@ export function tryAcquire(userId: string): string | null {
 export function releaseSlot(userId: string, token: string | null): void {
   if (token && inflight.get(userId)?.token === token) inflight.delete(userId);
 }
+
+/** 只查不占：批改（P2 起锁在 D1 任务行）提交时尽力互查本 isolate 内的 polish/OCR 在飞锁。
+ *  跨 isolate 不可见是已知近似——批改与润色的可靠互斥由润色侧的 hasRunningReviewJob 保证。 */
+export function peekInflight(userId: string): boolean {
+  const v = inflight.get(userId);
+  return !!v && Date.now() - v.ts < LOCK_TTL_MS;
+}

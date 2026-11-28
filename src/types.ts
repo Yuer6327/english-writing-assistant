@@ -6,6 +6,9 @@
 export interface Env {
   /** 业务库（作文/稿件/批改） */
   DB: D1Database;
+  /** 批改工作流（P2 迁移 2026-11-28）：POST 批改创建实例（id = review_jobs.id），
+   *  AI 链路在工作流内异步执行；cron 清扫用 get()/cancel() 兜底卡死实例 */
+  REVIEW_WORKFLOW: Workflow;
   /** 统一认证平台（auth）Service Binding：会话校验走 POST /internal/validate（2026-11-07 起
    *  收回 AUTH_DB 直查绑定——消费方不再持身份库整库读写权，见 docs/multi-system-integration-review §2 S1） */
   AUTH: Fetcher;

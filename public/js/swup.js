@@ -461,7 +461,7 @@ window.addEventListener('popstate', async () => {
 });
 
 // ── 初始化 ──
-import { getSession, loginHref, primeSession } from './api.js?v=20261127a';
+import { getSession, loginHref, primeSession } from './api.js?v=20261128b';
 import { rollNumber } from './silk.js?v=20261121a';
 
 // ── 导航栏会话态（navbar 持久化，查重防重复追加；本模块全站常驻）──
