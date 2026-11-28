@@ -2,6 +2,15 @@
 export const MAX_IMAGES = 3;
 export const MAX_IMAGE_CHARS = 400_000;
 
+/** 上游实测支持的图片 MIME 白名单（2026-11-28 三车道真实调用实测）：
+ *  longcat/deepseek/agnes 的共同支持集；avif 被 longcat 硬拒（HTTP 400
+ *  "Supported formats: [bmp, gif, jpeg, png, tiff, webp]"），heic/heif 三家接受度均
+ *  未验证（测试环境无法生成）→ 一并拒收。此前白名单放行 avif，用户上传 AVIF +
+ *  选 LongCat 车道 = 必然 400（详见 docs/RESOURCE-AUDIT-2026-11-28.md §3⑨）。 */
+export const ALLOWED_IMAGE_MIME = 'png|jpe?g|webp|gif|bmp';
+export const ALLOWED_IMAGE_RE = new RegExp(`^data:image/(${ALLOWED_IMAGE_MIME});base64,`, 'i');
+export const ALLOWED_IMAGE_ERROR = '图片格式不支持（支持 jpg/png/webp/gif/bmp）';
+
 /** 通用多模态图片估值（每张） */
 export const IMAGE_TOKEN_ESTIMATE = 1600;
 /** DeepSeek 官方文档：每张图片消耗 token 上限 1024 */

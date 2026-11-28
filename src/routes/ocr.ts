@@ -20,7 +20,7 @@ import { tryAcquire, releaseSlot } from '../utils/inflight';
 import { checkGuestOcrGate, recordGuestOcr, guestIpLimitFor } from '../utils/quota';
 import { OCR_VLM_PROMPT } from '../utils/prompts';
 import { sanitizeOcrVlm } from '../utils/validate';
-import { MAX_IMAGES, MAX_IMAGE_CHARS, estimateImageTokens, estimateTextTokens } from '../utils/limits';
+import { MAX_IMAGES, MAX_IMAGE_CHARS, estimateImageTokens, estimateTextTokens, ALLOWED_IMAGE_RE, ALLOWED_IMAGE_ERROR } from '../utils/limits';
 import { baiduOcr, BAIDU_ENDPOINT_LABELS } from '../utils/baidu-ocr';
 
 const ocr = new Hono<{ Bindings: Env; Variables: Vars }>();
@@ -38,8 +38,8 @@ function parseDataUrl(dataUrl: unknown): { ok: true; base64: string } | { ok: fa
   if (typeof dataUrl !== 'string') return { ok: false, error: '图片数据格式无效，需为 data URL' };
   // 仅收位图 MIME：SVG 内可携带 <script>，虽然 <img> 引用不执行、直接导航也被浏览器拦，
   // 但历史数据显示这属于「宁可少收」的输入面（见 docs/SECURITY.md）
-  const m = dataUrl.match(/^data:image\/(png|jpe?g|webp|gif|bmp|heic|heif|avif);base64,/i);
-  if (!m) return { ok: false, error: '图片格式不支持（需 jpg/png/webp 等位图）' };
+  const m = dataUrl.match(ALLOWED_IMAGE_RE);
+  if (!m) return { ok: false, error: ALLOWED_IMAGE_ERROR };
   const base64 = dataUrl.slice(m[0].length);
   if (!/^[A-Za-z0-9+/=]+$/.test(base64)) return { ok: false, error: '图片数据无效' };
   return { ok: true, base64 };
@@ -169,8 +169,8 @@ ocr.post('/', userMiddleware, aiRateLimit, async (c) => {
 
   // ── 大模型视觉 OCR（与批改同构：免费额度 / BYOK / 付费档）──
   for (const img of images) {
-    if (typeof img !== 'string' || !/^data:image\/(png|jpe?g|webp|gif|bmp|heic|heif|avif);base64,/i.test(img)) {
-      return c.json({ error: '图片格式不支持（需 jpg/png/webp 等位图）' }, 400);
+    if (typeof img !== 'string' || !ALLOWED_IMAGE_RE.test(img)) {
+      return c.json({ error: ALLOWED_IMAGE_ERROR }, 400);
     }
     if (img.length > MAX_IMAGE_CHARS) return c.json({ error: '单张图片过大，请压缩后再上传' }, 400);
   }

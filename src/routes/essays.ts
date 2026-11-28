@@ -37,7 +37,7 @@ import { preCleanChannel, type PreCleanOutcome } from '../utils/preclean';
 import { shouldForceHarden } from '../utils/audit';
 import { scanTopicImages, type ImageTextScan } from '../utils/image-text';
 import { seedSampleEssay } from '../sample/seed';
-import { MAX_IMAGES, MAX_IMAGE_CHARS, estimateImageTokens, estimateTextTokens } from '../utils/limits';
+import { MAX_IMAGES, MAX_IMAGE_CHARS, estimateImageTokens, estimateTextTokens, ALLOWED_IMAGE_RE, ALLOWED_IMAGE_ERROR } from '../utils/limits';
 
 const api = new Hono<{ Bindings: Env; Variables: Vars }>();
 
@@ -84,8 +84,8 @@ function validImages(images: unknown): { ok: true; images: string[] } | { ok: fa
   if (!Array.isArray(images)) return { ok: false, error: 'images 需为数组' };
   if (images.length > MAX_IMAGES) return { ok: false, error: `图片最多 ${MAX_IMAGES} 张` };
   for (const img of images) {
-    if (typeof img !== 'string' || !/^data:image\/(png|jpe?g|webp|gif|bmp|heic|heif|avif);base64,/i.test(img)) {
-      return { ok: false, error: '图片格式不支持（需 jpg/png/webp 等位图）' };
+    if (typeof img !== 'string' || !ALLOWED_IMAGE_RE.test(img)) {
+      return { ok: false, error: ALLOWED_IMAGE_ERROR };
     }
     // base64 字符集校验（比 ocr.ts 更严：禁中间 = / 空白 / URL-safe 变体）：畸形编码在上游报错前就拒
     const b64 = img.slice(img.indexOf(',') + 1);
@@ -308,7 +308,10 @@ api.get('/essays/:id', userMiddleware, async (c) => {
     drafts: drafts.results.map(d => ({
       id: d.id, essay_id: d.essay_id, version: d.version, text: d.text,
       source: d.source, word_count: d.word_count, handwriting_score: d.handwriting_score,
-      ocr_image_count: parseJsonField<string[]>(d.ocr_images, []).length,
+      // 停读手写原图（2026-11-28 工单【B】）：ocr_images 无任何读取点（该端点前端从未调用、
+      // 此计数前端从不渲染、OCR 文字在 drafts.text、书写质量在 handwriting_score）。
+      // 字段保留为 0 维持响应形状稳定；存量图片由迁移 0010 清除。
+      ocr_image_count: 0,
       review_count: d.review_count, created_at: d.created_at,
       reviews: reviews.filter(r => r.draft_id === d.id).map(r => ({
         id: r.id, model: r.model, created_at: r.created_at, reviewed_text: r.reviewed_text ?? null,
@@ -319,17 +322,6 @@ api.get('/essays/:id', userMiddleware, async (c) => {
       id: p.id, draft_id: p.draft_id, mode: p.mode, created_at: p.created_at,
     })),
   });
-});
-
-// ── 按需读取某稿 OCR 原图（详情接口只返回图片数量）──
-api.get('/drafts/:id/images', userMiddleware, async (c) => {
-  const draftId = parseId(c.req.param('id'));
-  if (draftId === null) return c.json({ error: '稿件不存在' }, 404);
-  const row = await c.env.DB.prepare(
-    'SELECT ocr_images FROM drafts WHERE id = ? AND user_id = ?',
-  ).bind(draftId, c.get('userId')).first<{ ocr_images: string | null }>();
-  if (!row) return c.json({ error: '稿件不存在' }, 404);
-  return c.json({ images: parseJsonField<string[]>(row.ocr_images, []) });
 });
 
 // ── 更新作文（标题/题目/自定义提示词）──
@@ -420,6 +412,8 @@ api.post('/essays/:id/drafts', userMiddleware, async (c) => {
   if (text.length > MAX_ESSAY_CHARS) return c.json({ error: '稿件内容过长' }, 400);
 
   const source = ['photo', 'text', 'polish'].includes(body.source) ? body.source : 'text';
+  // 保留 ocr_images 入参校验（兼容旧前端 + 防超大 body 混入），但不再落库：
+  // 照片存了 3 个月、读了 0 次（详见 docs/RESOURCE-AUDIT-2026-11-28.md §3①）
   const img = validImages(body.ocr_images);
   if (!img.ok) return c.json({ error: img.error }, 400);
 
@@ -442,11 +436,10 @@ api.post('/essays/:id/drafts', userMiddleware, async (c) => {
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       result = await c.env.DB.prepare(
-        `INSERT INTO drafts (essay_id, user_id, version, text, source, word_count, handwriting_score, ocr_images)
-         SELECT ?, ?, COALESCE(MAX(version), 0) + 1, ?, ?, ?, ?, ?
+        `INSERT INTO drafts (essay_id, user_id, version, text, source, word_count, handwriting_score)
+         SELECT ?, ?, COALESCE(MAX(version), 0) + 1, ?, ?, ?, ?
            FROM drafts WHERE essay_id = ?`,
-      ).bind(essayId, userId, text, source, countWords(text), handwriting,
-        img.images.length ? JSON.stringify(img.images) : null, essayId).run();
+      ).bind(essayId, userId, text, source, countWords(text), handwriting, essayId).run();
       break;
     } catch (err) {
       if (attempt === 1 || !/UNIQUE constraint failed/i.test(String(err))) throw err;
