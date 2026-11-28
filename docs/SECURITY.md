@@ -76,7 +76,8 @@
 ### F9【基础设施·本地联调】dev registry 不可靠的回退
 - Windows 下 wrangler 多 worker dev registry 偶发 `Network connection lost`。
 - **修复**：新增两个**仅本地生效**（生产绝不配置，`ENABLE_DEV_SESSION=1` 同款门禁）的变量：
-  - `DEV_AGNES_BASE_URL`：免费档 AI 指向本地 mock（`agnesBaseUrls(env)`，须 `ENABLE_DEV_SESSION=1`）；
+  - `DEV_AGNES_BASE_URL`：Agnes 车道 AI 指向本地 mock（`agnesBaseUrls(env)`，须 `ENABLE_DEV_SESSION=1`）；
+  - `DEV_INTERNAI_BASE_URL`：免费通道（InternAI）AI 指向本地 mock（`internaiBaseUrl`，同一门禁）；
   - `DEV_BILLING_URL`：billing 客户端改走 HTTP 直连，绕开 dev registry。
 
 ## 三、测试自身的教训（已固化进套件）

@@ -16,6 +16,7 @@ import type { Env, Vars } from '../types';
 import { userMiddleware } from '../middleware/auth';
 import { wallet } from '../utils/billing';
 import { quotaState } from '../utils/quota';
+import { platformInfo } from '../utils/config-store';
 
 const auth = new Hono<{ Bindings: Env; Variables: Vars }>();
 
@@ -26,13 +27,17 @@ auth.get('/me', userMiddleware, async (c) => {
 
   let quota = null;
   try {
-    quota = await quotaState(c.env.DB, userId, isGuest);
+    quota = await quotaState(c.env, userId, isGuest);
   } catch (err) {
     console.error('[auth/me] 配额查询失败（降级为 null）:', err instanceof Error ? err.message : err);
   }
 
+  // 平台信息（默认车道 / 免费车道显示名 / 游客可用车道）：管理员可在 /admin 页调整。
+  // platformInfo 内部已 try/catch 恒回落，绝不因 billing 抖动让 /me 失败。
+  const platform = await platformInfo(c.env);
+
   if (isGuest) {
-    return c.json({ logged_in: false, id: userId, guest: true, quota });
+    return c.json({ logged_in: false, id: userId, guest: true, quota, platform });
   }
 
   let balance: number | null = null;
@@ -48,6 +53,7 @@ auth.get('/me', userMiddleware, async (c) => {
     role: c.get('role'),
     wallet: { balance },
     quota,
+    platform,
   });
 });
 

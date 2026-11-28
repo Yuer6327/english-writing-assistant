@@ -28,8 +28,10 @@ export interface Env {
   BAIDU_OCR_SK?: string;
   /** 仅本地开发：置 '1' 才开放 /api/auth/dev-session 测试会话（生产绝不配置） */
   ENABLE_DEV_SESSION?: string;
-  /** 仅本地开发：把免费档 AI 指到本地 mock（须同时 ENABLE_DEV_SESSION=1；生产绝不配置） */
+  /** 仅本地开发：把 Agnes 车道 AI 指到本地 mock（须同时 ENABLE_DEV_SESSION=1；生产绝不配置） */
   DEV_AGNES_BASE_URL?: string;
+  /** 仅本地开发：把免费通道（InternAI）AI 指到本地 mock（须同时 ENABLE_DEV_SESSION=1；生产绝不配置） */
+  DEV_INTERNAI_BASE_URL?: string;
   /** 仅本地开发：billing 走 HTTP 直连（dev registry 不可用时的回退；生产绝不配置） */
   DEV_BILLING_URL?: string;
   /** 仅本地开发：auth 会话校验走 HTTP 直连本地 stub（须同时 ENABLE_DEV_SESSION=1；生产绝不配置） */

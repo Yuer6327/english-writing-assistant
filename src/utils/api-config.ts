@@ -1,17 +1,19 @@
 // ============================================================
 // api-config.ts — AI 车道解析（模型库单源 = billing catalog）
-// 车道约定（2026-11-05 定）：
-//   · 免费档 'free'（llm:agnes-flash）与 'byok' 伪车道在客户端**硬编码**——
-//     首屏零额外请求，AGNES_* 常量为此保留；
-//   · 其余车道（longcat/deepseek/...）以 billing /internal/catalog 为唯一源，
-//     本文件不再维护车道表（旧 LANE_SERVICE 已删除）——加模型只改 billing catalog。
+// 车道约定（2026-11-23 修订）：
+//   · 'free' 是**稳定车道契约**（前端 value / 游客车道 / 次数门禁都按它判定），
+//     但具体服务商由 billing catalog 的 lane='free' 条目决定（当前 = InternAI
+//     DeepSeek V4.1 Flash）；换免费服务商只改 billing catalog；
+//   · 'byok' 伪车道在客户端硬编码（自备 Key，无服务商目录）；
+//   · 其余车道（agnes/longcat/deepseek/...）以 billing /internal/catalog 为唯一源，
+//     本文件不维护车道表——加模型只改 billing catalog。
 // BYOK 凭证与上游密钥均已上收 yuer-billing（加密存储、跨项目复用）；
 // 本文件只负责：车道选择 → 车道归一（catalog 校验）→ 经 Service Binding
-// 取明文配置（仅内网），并保留 Agnes 全局共享额度的限流闸门。
-// billing 不可用时的免费链路（2026-11-07 审查 #3 口径修订，现在为真）：
-//   免费车道不发目录请求；config 走 isolate 缓存（全局 5min）+ 失败回退旧缓存，
-//   批改侧免费车道 hold 为 fire-and-forget——billing 短暂宕机时免费批改照常
-//   （仅 isolate 冷启动 + 从未成功取过 agnes 配置的窗口除外：key 由 billing 托管）。
+// 取明文配置（仅内网），并保留 Agnes 共享额度的限流闸门（lane='agnes' 与预清洗）。
+// billing 不可用时的免费链路（2026-11-07 审查 #3 口径修订）：
+//   config 走 isolate 缓存（全局 5min）+ 失败回退旧缓存，批改侧免费车道 hold 为
+//   fire-and-forget——billing 短暂宕机时免费批改照常（目录同样 5min 缓存；
+//   isolate 冷启动 + 从未成功取过配置的窗口除外：key 由 billing 托管）。
 // ============================================================
 
 import type { Env, ApiConfig } from '../types';
@@ -20,13 +22,15 @@ import * as billing from './billing';
 import type { CatalogEntry } from './billing';
 import type { AICallOpts } from './ai';
 
-// ── 硬编码车道：免费档 + BYOK 伪车道（模型库单源约定的客户端例外）──
+// ── 硬编码车道：仅 BYOK 伪车道（真正服务不由服务商决定）。
+// 免费档 'free' 自 2026-11-23 起改由 billing catalog 单源解析（当前 = InternAI
+// DeepSeek V4.1 Flash）：服务 id / 显示名 / 输出放大 / 思考强度都随目录走，
+// 换免费服务商只改 billing catalog，不改本仓代码。 ──
 export const HARDCODED_LANES: Record<string, string> = {
-  free: 'llm:agnes-flash',
   byok: 'byok',
 };
 
-// ── 公用免费 API（Agnes）——常量保留（免费档硬编码 + 前端展示用）──
+// ── 公用免费 API（Agnes）——常量保留（lane='agnes' 的端点覆盖 + 设置页展示用）──
 export const AGNES_BASE_URLS = [
   'https://apihub.agnes-ai.cn/v1',   // 中国大陆（Workers 出网实际能通）
   'https://apihub.agnes-ai.com/v1',  // 国际
@@ -34,9 +38,9 @@ export const AGNES_BASE_URLS = [
 export const AGNES_MODEL = 'agnes-3.0-flash';
 
 /**
- * 免费档端点（env 感知）。仅当 ENABLE_DEV_SESSION=1（本地联调/攻防测试门禁）
- * 且配置了 DEV_AGNES_BASE_URL 时，才把免费档指向本地 mock；生产两个变量都不配置，
- * 恒走官方双端点。用于本地无外呼的 AI 链路测试。
+ * 上游端点覆盖（env 感知）。仅当 ENABLE_DEV_SESSION=1（本地联调/攻防测试门禁）
+ * 且配置了 DEV_AGNES_BASE_URL / DEV_INTERNAI_BASE_URL 时，才把对应车道指向本地 mock；
+ * 生产两个变量都不配置，恒走 catalog 下发的官方端点。用于本地无外呼的 AI 链路测试。
  */
 export function agnesBaseUrls(env: Env): string | string[] {
   if ((env.ENABLE_DEV_SESSION || '') === '1' && env.DEV_AGNES_BASE_URL) {
@@ -45,24 +49,116 @@ export function agnesBaseUrls(env: Env): string | string[] {
   return AGNES_BASE_URLS;
 }
 
+/** 免费通道（InternAI）端点覆盖：仅本地 dev mock 使用，生产原样返回 catalog 地址。 */
+function internaiBaseUrl(env: Env, baseUrl: string | string[]): string | string[] {
+  if ((env.ENABLE_DEV_SESSION || '') === '1' && env.DEV_INTERNAI_BASE_URL) {
+    return env.DEV_INTERNAI_BASE_URL;
+  }
+  return baseUrl;
+}
+
 /** 用户可选车道：'free'/'byok' 硬编码 + billing catalog 下发的车道短名。
  *  用 string 而非字面量联合——车道集合由 billing catalog 单源定义，客户端不再枚举。 */
 export type Lane = string;
 
-/** 模型目录（isolate 内存 TTL 缓存）：一次拉取，所有请求 5 分钟内复用 */
-let catalogCache: { at: number; items: CatalogEntry[] } | null = null;
+/** 模型目录 + 平台默认值（isolate 内存 TTL 缓存）：一次拉取，所有请求 5 分钟内复用。
+ *  2026-11-27 起缓存改存 { services, defaults }（默认车道 / 免费服务 id 由管理员在
+ *  billing 侧配置，本仓不再硬编码）。 */
+interface CatalogSnapshot {
+  services: CatalogEntry[];
+  defaults: { defaultLane: string; freeServiceId: string };
+}
+
+/** 目录/平台默认值不可用时的兜底（与 billing 迁移的初始值一致） */
+const FALLBACK_DEFAULTS = { defaultLane: 'free', freeServiceId: 'llm:internai-flash' } as const;
+
+let catalogCache: { at: number; data: CatalogSnapshot } | null = null;
+/** 失败负缓存：只记「刚刚失败过」，绝不缓存数据本身（旧教训：缓存坏形状会让
+ *  resolveLane 全线 TypeError）。作用是 billing 宕机时 /me、OCR、批改不再逐个请求
+ *  各等满 5s 超时——30s 内直接按目录不可用快速失败/回落。 */
+let catalogFailAt = 0;
+const CATALOG_FAIL_TTL_MS = 30_000;
+/** 刷新失败时允许回落的旧快照上限（与 billing 侧目录陈旧上限同量级） */
+const STALE_MAX_MS = 10 * 60_000;
 const CATALOG_TTL_MS = 5 * 60_000;
 
-/** 拉取模型目录（缓存优先）。失败/形状非法上抛且不缓存（2026-11-06 审计：
- *  曾把 undefined 缓存 5 分钟 → resolveLane 变 TypeError 全线 500） */
-export async function getCatalog(env: Env): Promise<CatalogEntry[]> {
-  if (catalogCache && Date.now() - catalogCache.at < CATALOG_TTL_MS) return catalogCache.items;
-  const items = await billing.catalog(env);
-  if (!Array.isArray(items)) {
+/** 读取 billing 目录并归一为 { services, defaults }。
+ *  兼容两种响应形态：新 billing 下发 `{ services, defaults }`；旧 billing 只下发 services 数组
+ *  → defaults 按「lane === 'free' 的服务」与缺省车道推导。失败/形状非法上抛且不缓存
+ *  （2026-11-06 审计：曾把 undefined 缓存 5 分钟 → resolveLane 变 TypeError 全线 500）。 */
+async function fetchCatalogSnapshot(env: Env): Promise<CatalogSnapshot> {
+  // 必须连同 defaults 一起取：只读 services 会把管理员的 default_lane / free_service_id
+  // 配置吞掉（默认车道永远是回落值 'free'）。
+  const raw = await billing.catalogWithDefaults(env);
+  // 空目录一律视为坏响应：billing 目录永远含内置服务（internai/agnes/longcat/…），
+  // 空列表只可能来自形状不匹配/迁移未执行。若照常缓存 5min，所有目录车道会变
+  // unknown_lane、免费链路跟着塌（billing.catalogWithDefaults 已把坏形状归一成 []，
+  // 所以这里的判空是唯一防线）。
+  if (!Array.isArray(raw.services) || raw.services.length === 0) {
     throw new billing.BillingError('模型目录响应异常', 503, 'catalog_invalid');
   }
-  catalogCache = { at: Date.now(), items };
-  return items;
+  const services = raw.services;
+  const d = raw.defaults as { defaultLane?: unknown; freeServiceId?: unknown } | null | undefined;
+  return {
+    services,
+    defaults: {
+      defaultLane: typeof d?.defaultLane === 'string' && d.defaultLane ? d.defaultLane : FALLBACK_DEFAULTS.defaultLane,
+      freeServiceId: typeof d?.freeServiceId === 'string' && d.freeServiceId
+        ? d.freeServiceId
+        : services.find((x) => x.lane === 'free')?.id ?? FALLBACK_DEFAULTS.freeServiceId,
+    },
+  };
+}
+
+/** 目录快照（缓存优先）。
+ *  · 成功：缓存 5min。
+ *  · 失败：有 ≤10min 的旧快照则回落（billing 短暂宕机时免费批改照常——免费车道的
+ *    serviceId/baseUrl 也来自目录，硬失败会把整条免费链路打死）；否则上抛。
+ *  · 失败本身 30s 负缓存：避免宕机期间每个 /me、OCR、批改请求都各等满 5s 超时。 */
+async function getCatalogSnapshot(env: Env): Promise<CatalogSnapshot> {
+  const now = Date.now();
+  if (catalogCache && now - catalogCache.at < CATALOG_TTL_MS) return catalogCache.data;
+  const staleUsable = catalogCache && now - catalogCache.at < STALE_MAX_MS ? catalogCache.data : null;
+  if (catalogFailAt && now - catalogFailAt < CATALOG_FAIL_TTL_MS) {
+    if (staleUsable) return staleUsable;
+    throw new billing.BillingError('模型目录暂不可用，请稍后重试', 503, 'catalog_unavailable');
+  }
+  let data: CatalogSnapshot;
+  try {
+    data = await fetchCatalogSnapshot(env);
+  } catch (err) {
+    catalogFailAt = now;
+    if (staleUsable) {
+      console.warn('[api-config] 目录刷新失败，回落旧快照:',
+        err instanceof Error ? err.message : err);
+      return staleUsable;
+    }
+    throw err;
+  }
+  catalogFailAt = 0;
+  catalogCache = { at: now, data };
+  return data;
+}
+
+/** 拉取模型目录（仅服务列表；调用方兼容旧行为） */
+export async function getCatalog(env: Env): Promise<CatalogEntry[]> {
+  return (await getCatalogSnapshot(env)).services;
+}
+
+/** 平台默认值（默认车道 / 免费服务 id）。**永不抛错**：目录不可用时回落
+ *  `{ defaultLane: 'free', freeServiceId: 'llm:internai-flash' }`（免费链路必须可用）。 */
+export async function getCatalogDefaults(env: Env): Promise<{ defaultLane: string; freeServiceId: string }> {
+  try {
+    return { ...(await getCatalogSnapshot(env)).defaults };
+  } catch (err) {
+    console.error('[api-config] 目录默认值拉取失败，回落默认:', err instanceof Error ? err.message : err);
+    return { ...FALLBACK_DEFAULTS };
+  }
+}
+
+/** 目录缓存失效（管理写操作成功后调用；同 isolate 立即生效，跨 isolate 等 5min TTL） */
+export function invalidateCatalogCache(): void {
+  catalogCache = null;
 }
 
 // ── billing.config isolate 缓存（2026-11-07 审查 #1：省掉每次 AI 请求 1 次跨 Worker 往返）──
@@ -106,6 +202,19 @@ export function invalidateUserConfig(userId: string): void {
   configCache.delete(`u:${userId}`);
 }
 
+/** 服务级配置缓存失效（管理员改目录后调用）：自定义服务轮换 Key/baseUrl/上游模型、
+ *  或内置服务被覆盖时，`g:${serviceId}` 条目会让本 isolate 在 5min 内继续用旧凭证。
+ *  不传 serviceId 则清空全部全局（`g:`）条目——目录写操作可能连带改到多条服务。 */
+export function invalidateServiceConfig(serviceId?: string): void {
+  if (serviceId) {
+    configCache.delete(`g:${serviceId}`);
+    return;
+  }
+  for (const key of configCache.keys()) {
+    if (key.startsWith('g:')) configCache.delete(key);
+  }
+}
+
 /** 解析后的配置：ApiConfig + 计费所需的服务档位 id + 目录条目（硬编码车道为 null） */
 export interface ResolvedConfig extends ApiConfig {
   /** billing 服务档位（hold/settle 用）；byok 视觉模型解析后仍为 'byok' */
@@ -116,14 +225,30 @@ export interface ResolvedConfig extends ApiConfig {
   entry: CatalogEntry | null;
 }
 
-/** 用户默认车道（未显式选择时）：已配置 BYOK → byok，否则免费档（与历史行为一致） */
+/** 用户默认车道（未显式选择时）：读 billing 平台默认值（管理员可在 /admin 调整）。
+ *  **必须校验车道仍然存在且启用**：管理员切换「免费模型」会让旧免费服务失去 lane
+ * （例如默认车道是 agnes，随后把 agnes 设为免费模型 → 它的 lane 变成 'free'），
+ * 直接返回旧值会让 laneToService 抛 400 unknown_lane，把整条批改链路打死。
+ *  目录不可用 / 车道失效时回落 'free'（免费链路必须可用）。BYOK 需显式选择。 */
 export async function defaultLane(env: Env, userId: string): Promise<Lane> {
+  const lane = (await getCatalogDefaults(env)).defaultLane || 'free';
+  // 平台默认是 free（未显式配置）时保留旧语义：已配置自备 Key 的用户默认走 BYOK——
+  // 否则他们会在不选车道时被静默切到免费通道，白吃每日次数（BYOK 本不计次）。
+  // 管理员显式把默认车道设成其他值（含 byok/付费档）时以此为准。
+  if (lane === 'free') {
+    // 游客没有钱包/自备 Key：不查 byokStatus（省一次跨 Worker 往返，游客路径是热路径）
+    if (userId.startsWith('guest:')) return 'free';
+    try {
+      const st = await billing.byokStatus(env, userId);
+      if (st.configured) return 'byok';
+    } catch { /* billing 不可用 → 免费通道（config 解析会给出明确错误） */ }
+    return 'free';
+  }
+  if (lane === 'byok') return lane;
   try {
-    const st = await billing.byokStatus(env, userId);
-    return st.configured ? 'byok' : 'free';
-  } catch (err) {
-    // billing 不可用时按免费档走（后续 config 解析会给出明确错误）
-    console.error('[api-config] byokStatus 失败，默认免费档:', err instanceof Error ? err.message : err);
+    const entries = await getCatalog(env);
+    return entries.some((e) => e.lane === lane && e.enabled) ? lane : 'free';
+  } catch {
     return 'free';
   }
 }
@@ -135,12 +260,27 @@ async function laneToService(env: Env, lane: Lane): Promise<{ serviceId: string;
   // Object.hasOwn 防原型链键（'constructor'/'hasOwnProperty' 等会 truthy 命中）
   const hardcoded = Object.hasOwn(HARDCODED_LANES, lane) ? HARDCODED_LANES[lane] : undefined;
   if (hardcoded) return { serviceId: hardcoded, entry: null };
-  const entry = (await getCatalog(env)).find((e) => e.lane === lane || e.id === lane);
+  let entries: CatalogEntry[];
+  try {
+    entries = await getCatalog(env);
+  } catch (err) {
+    // 降级：目录不可用（billing 宕机 / 冷启动未取过）时免费车道仍须可用——
+    // 服务 id 取平台默认免费服务，config 走 isolate 里的陈旧缓存（免费链路不能因
+    // 目录抖动整体 503）。其余车道无法判定启停，按原错误上抛（aiConfigFail 兜底）。
+    if (lane === 'free') {
+      const { freeServiceId } = await getCatalogDefaults(env);
+      console.error('[api-config] 目录不可用，免费车道回落默认服务:', freeServiceId,
+        err instanceof Error ? `(${err.message})` : '');
+      return { serviceId: freeServiceId, entry: null };
+    }
+    throw err;
+  }
+  const entry = entries.find((e) => e.lane === lane || e.id === lane);
   if (!entry) throw new billing.BillingError(`未知模型通道：${lane}`, 400, 'unknown_lane');
   if (!entry.enabled) {
-    // LongCat 2026-12-03（北京日）起停止提供（catalog 日切 enabled:false）；其余车道为运行时停用
+    // 启停统一由 billing catalog 的 effective enabled 决定（日切/停用等日期逻辑只在 billing 侧）
     const msg = entry.id === 'llm:longcat'
-      ? 'LongCat 体验通道已下线，请改用免费通道'
+      ? '该体验通道已下线，请改用免费通道'
       : '该模型暂不可用';
     throw new billing.BillingError(msg, 409, 'model_disabled');
   }
@@ -149,13 +289,20 @@ async function laneToService(env: Env, lane: Lane): Promise<{ serviceId: string;
 
 /** 按显式车道解析模型配置（路由层用） */
 export async function resolveLane(env: Env, userId: string, lane: Lane): Promise<ResolvedConfig> {
-  // Agnes 全局共享额度闸门：只拦免费车道（BYOK / 付费档不吃共享桶）
-  if (lane === 'free' && agnesGlobalRateHit()) throw new AgnesRateLimitError();
   const { serviceId, entry } = await laneToService(env, lane);
+  // Agnes 共享额度闸门：按 provider 判定而不是车道名——管理员可以把免费车道指向
+  // Agnes（服务获得 lane='free'），也可把自定义服务标成 agnes；按车道名会漏拦共享桶。
+  // 预清洗走 lane='agnes'，同样受此闸门保护（命中即 fail-open 跳过，不影响主链路）。
+  if (entry?.provider === 'agnes' && agnesGlobalRateHit()) throw new AgnesRateLimitError();
   const cached = await getConfigCached(env, userId, serviceId);
-  // 克隆后再做 env 感知改写，避免污染缓存对象（agnes dev mock 只对本请求生效）
+  // 克隆后再做 env 感知改写，避免污染缓存对象（agnes dev mock 只对本请求生效）。
+  // 只对内置服务生效：自定义服务的 baseUrl 由管理员填写，必须原样使用——
+  // 否则把 provider 填成 agnes/internai 的自定义服务会被覆盖到官方端点（请求打错地方）。
   const cfg = { ...cached };
-  if (cfg.provider === 'agnes') cfg.baseUrl = agnesBaseUrls(env);
+  if (entry?.custom !== true) {
+    if (cfg.provider === 'agnes') cfg.baseUrl = agnesBaseUrls(env);
+    else if (cfg.provider === 'internai') cfg.baseUrl = internaiBaseUrl(env, cfg.baseUrl);
+  }
   return {
     provider: cfg.provider,
     key: cfg.key,
@@ -207,7 +354,7 @@ export async function getVisionConfig(env: Env, userId: string, lane?: Lane): Pr
 
 /** 目录条目 → ai.ts 调用参数（response_format 支持性 / 仅流式 / 思考 / 免重试）。
  *  硬编码车道（null）不传：ai.ts 按模型名正则 + 运行时记忆推断（既有行为）。
- *  配置了 thinkingBudget 的模型（LongCat 系）：默认调用显式关思考——辅助小调用
+ *  配置了 thinkingBudget / reasoningEffort 的模型：默认调用显式关思考——辅助小调用
  *  （语义检测 / 盲评 / 采样，15~40s 死线）烧不起思考；深度调用用 aiDeepOpts。 */
 export function aiCallOpts(entry: CatalogEntry | null | undefined): AICallOpts | undefined {
   if (!entry) return undefined;
@@ -215,13 +362,17 @@ export function aiCallOpts(entry: CatalogEntry | null | undefined): AICallOpts |
     supportsResponseFormat: entry.jsonMode,
     streamOnly: entry.streamOnly,
     noRetry: entry.noRetry,
-    ...(entry.thinkingBudget ? { thinking: 'off' as const } : {}),
+    ...(entry.thinkingBudget || entry.reasoningEffort ? { thinking: 'off' as const } : {}),
   };
 }
 
-/** 深度调用（批改主调用 / 全文润色）：配置了思考预算的模型按预算开思考（catalog 单源）。 */
+/** 深度调用（批改主调用 / 全文润色）：按目录配置开思考（reasoningEffort 优先于 thinkingBudget）。 */
 export function aiDeepOpts(entry: CatalogEntry | null | undefined): AICallOpts | undefined {
   const base = aiCallOpts(entry);
-  if (!base || !entry?.thinkingBudget) return base;
-  return { ...base, thinking: entry.thinkingBudget };
+  if (!base) return base;
+  if (entry?.reasoningEffort) {
+    return { ...base, thinking: undefined, reasoningEffort: entry.reasoningEffort };
+  }
+  if (entry?.thinkingBudget) return { ...base, thinking: entry.thinkingBudget };
+  return base;
 }

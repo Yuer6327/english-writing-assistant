@@ -55,6 +55,39 @@ function banRemainingSec(url: string): number {
   return until > Date.now() ? Math.ceil((until - Date.now()) / 1000) : 0;
 }
 
+/** 上游跳转上限：Workers 的 fetch 默认自动跟最多 20 跳且不保留 Cookie——遇到反爬 JS 挑战
+ *  （Set-Cookie + 302 回原地址）会连打 20 次子请求，直接把单次调用的 50 次子请求额度烧穿，
+ *  后续 billing / D1 全部报 "Too many subrequests"，用户看到的是"AI 返回格式不符合要求"。
+ *  改为手动重定向：最多再跟 AI_REDIRECT_MAX 跳（兼容 BYOK 的 http→https / 尾斜杠归一），
+ *  超出即明确报错，一条坏通道最多花 3 次子请求。 */
+const AI_REDIRECT_MAX = 2;
+
+async function fetchAIDirect(endpointUrl: string, init: RequestInit): Promise<Response> {
+  let url = endpointUrl;
+  const origin0 = new URL(url).origin;
+  let headers = init.headers;
+  for (let hop = 0; ; hop++) {
+    const resp = await fetch(url, { ...init, headers, redirect: 'manual' });
+    if (resp.status < 300 || resp.status >= 400) return resp;
+    const loc = resp.headers.get('location');
+    if (!loc) return resp;
+    resp.body?.cancel().catch(() => { /* 释放被丢弃的跳转响应体 */ });
+    if (hop >= AI_REDIRECT_MAX) {
+      throw new Error(`AI 上游重定向异常（连续 ${hop + 1} 次，疑似网关配置错误或反爬拦截），该通道服务端不可用`);
+    }
+    const next = new URL(loc, url).toString();
+    // 跨源跳转必须摘掉密钥：native fetch 跨源会自动剥 Authorization，手写重定向
+    // 若不剥，凭据会被带到一个我们没打算信任的主机（BYOK 端点被劫持/配错时泄露用户 Key）。
+    if (new URL(next).origin !== origin0 && headers) {
+      const h = new Headers(headers);
+      h.delete('Authorization');
+      headers = h;
+    }
+    url = next;
+    console.error(`[callAI] 上游重定向 → ${url}（第 ${hop + 1} 跳）`);
+  }
+}
+
 /** 排班：未封堵的端点按配置顺序在前；都封堵时"先解封"的在前 */
 function orderEndpoints(baseUrl: string | string[]): string[] {
   const urls = (Array.isArray(baseUrl) ? baseUrl : [baseUrl])
@@ -109,6 +142,13 @@ export function isAIRateLimitError(err: unknown): boolean {
 /** 把上游原始报错转成用户能看懂的中文提示 */
 export function friendlyAIError(err: unknown): string {
   const raw = (err instanceof Error ? err.message : String(err ?? '')).trim();
+  // 跳转挑战 / 子请求额度耗尽：都不是"稍后重试"能自愈的，必须换通道
+  if (/Too many subrequests/i.test(raw)) {
+    return '批改调用链已超出本次请求的可用调用预算（上游通道异常导致），请稍后重试或改用其他模型通道';
+  }
+  if (/Too many redirects|重定向异常|要求跳转验证|疑似反爬/i.test(raw)) {
+    return '该模型通道的上游网关异常（持续重定向 / 要求浏览器验证），服务端无法通行；请改用其他模型通道';
+  }
   if (isCloudflareEndpointBlock(raw)) {
     const sec = aiRetryAfterSec(err);
     const hint = sec === null
@@ -147,6 +187,7 @@ export interface ContentPart {
  *  catalog 车道以 opts.thinking 为准（'off' / budget_tokens）；free/byok 硬编码车道
  *  无目录可查，按模型名正则兜底（BYOK 自带 LongCat 模型同样受益）。 */
 function thinkingBodyFor(model: string, opts?: AICallOpts): Record<string, unknown> {
+  if (opts?.reasoningEffort) return { reasoning_effort: opts.reasoningEffort };
   if (opts?.thinking === 'off') return { thinking: { type: 'disabled' } };
   if (typeof opts?.thinking === 'number') return { thinking: { type: 'enabled', budget_tokens: opts.thinking } };
   return /^LongCat/i.test(model) ? { thinking: { type: 'disabled' } } : {};
@@ -194,6 +235,9 @@ export interface AICallOpts {
   /** 思考参数：'off' = 显式关思考；number = 开思考并限 budget_tokens（LongCat 系，
    *  Anthropic 风格嵌套字段被上游尊重）。缺省 = 不发思考参数（deepseek 系思考不可控）。 */
   thinking?: 'off' | number;
+  /** 思考强度（InternAI 等 OpenAI 风格上游）：顶层 reasoning_effort。
+   *  与 thinking 互斥；深度调用由 catalog entry.reasoningEffort 下发。 */
+  reasoningEffort?: 'low' | 'high' | 'xhigh' | 'max';
   /** 上游不稳，失败不重试（catalog noRetry，避免双倍上游计费）：跳过 response_format
    *  回退重试与限流后同端点重试（端点间 failover 保留） */
   noRetry?: boolean;
@@ -408,7 +452,7 @@ export async function callAIStreaming(
     armIdle();
     try {
       const url = `${endpointUrl.replace(/\/$/, '')}/chat/completions`;
-      const resp = await fetch(url, {
+      const resp = await fetchAIDirect(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
         body: JSON.stringify({
@@ -556,7 +600,7 @@ async function callAIFetch(
 
   try {
     const url = `${endpointUrl.replace(/\/$/, '')}/chat/completions`;
-    const resp = await fetch(url, {
+    const resp = await fetchAIDirect(url, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',

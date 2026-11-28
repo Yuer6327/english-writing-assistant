@@ -3,7 +3,7 @@
 // swup 管理：导出 init/cleanup。表单元素随 main 每次切页重建，均在 init 中绑定。
 // ============================================================
 
-import { api, toast, requireAuth, escapeHtml, formatBeijingTime } from './api.js?v=20261122a';
+import { api, toast, requireAuth, escapeHtml, formatBeijingTime } from './api.js?v=20261127a';
 import { silkScope, silkGet, silkPut, silkDrop, fpData, stampHtml, bindStamp, rollNumber } from './silk.js?v=20261121a';
 
 let generation = 0;
@@ -30,6 +30,10 @@ export async function init() {
   // 数据归属身份：登出/换账号后旧缓存整仓清空，绝不串数据
   silkScope(user.id);
 
+  // 平台免费车道名随会话下发（platform.free_lane_name），复用同一个 /api/auth/me 响应，不额外请求
+  const freeChip = document.getElementById('free-lane-name-chip');
+  if (freeChip && user.platform?.free_lane_name) freeChip.textContent = user.platform.free_lane_name;
+
   // 三个区域的数据与 DOM 相互独立，并行加载、各自处理失败；
   // 计费区直接复用 requireAuth 已返回的会话（不再单独 api.me() 重拉一遍）
   await Promise.all([
@@ -45,7 +49,8 @@ export async function init() {
 // 服务标签：免费档/OCR/自备 Key 客户端硬编码（模型库单源约定的客户端例外）；
 // 目录车道（longcat/deepseek/...）由 /api/billing/me 的 models 数组动态补齐（initBillingSection），不再手工维护
 const SERVICE_LABELS = {
-  'llm:agnes-flash': '批改（免费档）',
+  'llm:internai-flash': '批改（免费通道）',
+  'llm:agnes-flash': '批改（Agnes）',
   'ocr:baidu': '百度 OCR',
   'byok': '自备 Key',
 };
@@ -74,8 +79,8 @@ function renderQuotaRows(el, quota, billingRows) {
     rows.push(quotaBar(escapeHtml(serviceLabel(q.service)), q.used, q.limit));
   }
   const note = quota && quota.scope === 'guest'
-    ? `<div class="muted" style="font-size:12px;margin-top:6px">游客：每天 ${quota.essay_limit} 篇 · 一稿/二稿/三稿各一次；登录后每天 10 次、不限篇数</div>`
-    : (quota ? '<div class="muted" style="font-size:12px;margin-top:6px">免费通道按「成功批改」计次，失败不扣；DeepSeek 与自备 Key 不计次</div>' : '');
+    ? `<div class="muted" style="font-size:12px;margin-top:6px">游客：每天 ${quota.essay_limit} 篇 · 每篇 ${quota.draft_limit ?? 3} 稿各一次；登录后每天 ${quota.member_limit ?? 10} 次、不限篇数</div>`
+    : (quota ? '<div class="muted" style="font-size:12px;margin-top:6px">免费通道按「成功批改」计次，失败不扣；付费车道与自备 Key 不计次</div>' : '');
   el.innerHTML = (rows.join('') || '<span class="muted" style="font-size:12px">暂无额度配置</span>') + note;
 }
 
@@ -214,19 +219,19 @@ function fillApiSection(status, degraded) {
     ? '<span class="badge badge-pending">状态未知</span>'
     : configured
       ? '<span class="badge badge-completed">已配置</span>'
-      : '<span class="badge badge-failed">未配置（默认使用免费通道）</span>';
+      : '<span class="badge badge-failed">未配置（使用平台免费通道）</span>';
 
   const currentConfig = document.getElementById('current-config');
   if (configured) {
     const isAgnes = status.provider === 'agnes';
     currentConfig.innerHTML = `
       <div style="font-size:13px;color:var(--text-soft)">
-        <div>服务商：<strong>${isAgnes ? 'Agnes 公用免费 API' : '自备 API Key（BYOK）'}</strong></div>
+        <div>服务商：<strong>${isAgnes ? '平台免费通道' : '自备 API Key（BYOK）'}</strong></div>
         ${isAgnes ? '' : `<div>API 地址：<code>${escapeHtml(status.api_base_url || '')}</code></div>`}
         <div>批改模型：<code>${escapeHtml(status.model_name || '')}</code></div>
         ${status.vision_model_name
           ? `<div>视觉模型：<code>${escapeHtml(status.vision_model_name)}</code>（手写识别 / 看图批改）</div>`
-          : `<div>视觉模型：未单独配置（${isAgnes ? 'Agnes 原生支持图片' : '用主模型识别，需支持图片输入'}）</div>`}
+          : `<div>视觉模型：未单独配置（${isAgnes ? '平台免费通道原生支持图片' : '用主模型识别，需支持图片输入'}）</div>`}
       </div>
     `;
   }
@@ -309,13 +314,13 @@ async function initApiSection(gen = generation) {
     try {
         await api.saveApiKey({ provider: 'agnes' });
         if (gen !== generation) return;
-        toast('已启用 Agnes 公用免费 API', 'success');
+        toast('已切换为平台免费通道', 'success');
         silkDrop('apistatus'); // 配置已变：重载后必须取新状态，不能吃旧快照
         scheduleReload(gen);
     } catch (err) {
       if (gen !== generation) return;
       toast(err.message, 'error');
-      btn.disabled = false; btn.textContent = '启用 Agnes 免费 API';
+      btn.disabled = false; btn.textContent = '使用平台免费通道';
     }
   });
 

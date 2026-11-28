@@ -150,7 +150,7 @@ export interface ByokStatus {
 }
 
 /** 服务目录条目（GET /internal/catalog 下发的脱敏子集；模型库单源，客户端不自维护模型表）。
- *  免费档约定在客户端硬编码（lane 'free'），不依赖本列表。 */
+ *  免费档 'free' 也是目录里的普通条目（2026-11-23 起服务商由 catalog 决定）。 */
 export interface CatalogEntry {
   id: string;              // billing 服务 id（'llm:longcat' 等；hold/settle/config 用）
   lane: string;            // 对外车道短名（前端选项 value，兼容旧 model_id）
@@ -167,8 +167,15 @@ export interface CatalogEntry {
   maxOutputMin: number | null;
   budgetMs: number | null; // AI 时间预算
   thinkingBudget: number | null; // 思考预算（LongCat 系 budget_tokens；null = 不发思考参数）
+  reasoningEffort: 'low' | 'high' | 'xhigh' | 'max' | null; // 思考强度（InternAI 系顶层 reasoning_effort）
   imageTokenEstimate: number | null;
   noRetry: boolean;
+  /** 游客是否可用该车道（2026-11-27 起由管理员配置，前端/路由据此放行游客） */
+  guestAllowed: boolean;
+  /** 下拉排序（越小越前） */
+  sortOrder: number;
+  /** 运行时自定义服务（管理员新增）；自定义 baseUrl 不做 provider 端点覆盖 */
+  custom?: boolean;
   price: { inputHitPer1k: number; inputMissPer1k: number; outputPer1k: number } | null; // 微积分/1k；null=免费
 }
 
@@ -176,6 +183,121 @@ export interface CatalogEntry {
 export async function catalog(env: Env): Promise<CatalogEntry[]> {
   const d = await call<{ services: CatalogEntry[] }>(env, '/internal/catalog');
   return d.services;
+}
+
+/** 目录默认项（默认车道 / 免费服务 id）。管理员可在 /admin 页调整。 */
+export interface CatalogDefaults { defaultLane: string; freeServiceId: string; }
+
+/** 目录 + 默认项一次取回（api-config 的 5min 缓存用）。旧版 billing 无 defaults 字段时回落推导 */
+export async function catalogWithDefaults(
+  env: Env,
+): Promise<{ services: CatalogEntry[]; defaults: CatalogDefaults }> {
+  const d = await call<{ services: CatalogEntry[]; defaults?: CatalogDefaults }>(env, '/internal/catalog');
+  const services = Array.isArray(d.services) ? d.services : [];
+  const free = services.find(s => s.lane === 'free');
+  return {
+    services,
+    defaults: d.defaults && typeof d.defaults.defaultLane === 'string'
+      ? d.defaults
+      : { defaultLane: 'free', freeServiceId: free?.id ?? 'llm:internai-flash' },
+  };
+}
+
+/** 用户所属的 billing 标签组（免费额度档位用；游客/无标签返回 []） */
+export async function groups(env: Env, userId: string): Promise<string[]> {
+  const d = await call<{ groups: string[] }>(env, `/internal/groups/${encodeURIComponent(userId)}`);
+  return Array.isArray(d.groups) ? d.groups : [];
+}
+
+// ── 管理面（/internal/catalog-admin/*；管理员身份由 writing 的 auth 会话判定，
+//    billing 只信任 writing 注入的 actor。所有写操作在 billing 侧落 catalog_audit）──
+
+export interface AdminServiceView {
+  id: string;
+  /** 对外车道短名；null = 该服务当前没有对外车道（如被免费模型顶替后失去 'free'），
+   *  管理面仍列出它（可改显示名/停用/删除），但「设为默认」按钮应禁用。 */
+  lane: string | null;
+  provider: string;
+  tier: 'free' | 'free-quota' | 'paid';
+  enabled: boolean;
+  builtin: boolean;
+  custom: boolean;
+  heavy: boolean;
+  vision: boolean;
+  jsonMode: boolean;
+  displayName: string;
+  hint: string | null;
+  streamOnly: boolean;
+  maxOutputFactor: number;
+  maxOutputMin: number | null;
+  budgetMs: number | null;
+  thinkingBudget: number | null;
+  reasoningEffort: 'low' | 'high' | 'xhigh' | 'max' | null;
+  imageTokenEstimate: number | null;
+  noRetry: boolean;
+  guestAllowed: boolean;
+  sortOrder: number;
+  price: { inputHitPer1k: number; inputMissPer1k: number; outputPer1k: number } | null;
+  hasKey: boolean;
+  secretName: string | null;
+  baseUrl?: string;
+  upstreamModel?: string;
+  overridden: string[];
+}
+
+export interface CatalogAdminView {
+  services: AdminServiceView[];
+  defaults: CatalogDefaults;
+  groups: { group_key: string; name: string; members: number }[];
+}
+
+/**
+ * 管理面目录视图。
+ * 默认走 billing 的 30s 目录缓存——GET 不受写限流约束，若每次页面加载都 fresh=1，
+ * 任何一次管理员刷新都会击穿所有 isolate 共享的缓存（每次重读三张表）。
+ * 只有「刚写完、必须看到真值」的局部刷新才传 fresh=true。
+ */
+export function catalogAdmin(env: Env, opts: { fresh?: boolean } = {}): Promise<CatalogAdminView> {
+  return call<CatalogAdminView>(env, `/internal/catalog-admin${opts.fresh ? '?fresh=1' : ''}`);
+}
+
+export async function catalogAdminUpdateService(
+  env: Env, id: string, body: Record<string, unknown>,
+): Promise<void> {
+  await call(env, `/internal/catalog-admin/services/${encodeURIComponent(id)}`, { method: 'PUT', body });
+  swrClearAll();
+}
+
+export async function catalogAdminCreateService(
+  env: Env, body: Record<string, unknown>,
+): Promise<{ id: string }> {
+  const r = await call<{ id: string }>(env, '/internal/catalog-admin/services', { method: 'POST', body });
+  swrClearAll();
+  return r;
+}
+
+export async function catalogAdminDeleteService(
+  env: Env, id: string, actor?: string, actorName?: string,
+): Promise<void> {
+  await call(env, `/internal/catalog-admin/services/${encodeURIComponent(id)}`, {
+    method: 'DELETE', body: { actor, actorName },
+  });
+  swrClearAll();
+}
+
+export async function catalogAdminUpdateDefaults(
+  env: Env, body: Record<string, unknown>,
+): Promise<CatalogDefaults> {
+  const r = await call<{ ok: boolean; defaults: CatalogDefaults }>(
+    env, '/internal/catalog-admin/defaults', { method: 'PUT', body });
+  swrClearAll();
+  return r.defaults;
+}
+
+export async function catalogAdminAudit(env: Env, limit = 50): Promise<Record<string, unknown>[]> {
+  const d = await call<{ audit: Record<string, unknown>[] }>(
+    env, `/internal/catalog-admin/audit?limit=${Math.max(1, Math.min(100, limit))}`);
+  return Array.isArray(d.audit) ? d.audit : [];
 }
 
 export function byokStatus(env: Env, userId: string): Promise<ByokStatus> {

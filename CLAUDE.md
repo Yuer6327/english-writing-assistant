@@ -5,6 +5,8 @@
 > **待办任务清单见 [`docs/AUDIT.md`](docs/AUDIT.md)**（2026-10-27 全站审查：P0×5 / P1×12 / P2×7 + 功能建议 + 明确不做清单）。动手改提示词、计费、并发写入前先看那里的 P0 条目与「不可违反的既有约束」。
 >
 > **安全缺口见 [`docs/SECURITY-GAPS.md`](docs/SECURITY-GAPS.md)**（2026-11-02：自适应攻击 / 题图多模态注入 / 刷分监控三份工单）。提示词注入的现有防线与设计理由见 [`docs/INJECTION.md`](docs/INJECTION.md)。
+>
+> **运行时配置（2026-11-27）见 [`docs/ADMIN-CONFIG.md`](docs/ADMIN-CONFIG.md)**：管理员可在 `/admin` 页面可视化调整「默认模型 / 免费模型 / 车道启停 / 免费额度（含 billing 标签组档位）」，不需改代码或重新部署。模型库仍以 billing catalog 为唯一源（billing 新增运行时覆盖表）；免费额度以本仓 `system_settings.quota_config` 为唯一源。
 
 ## 线上地址与部署形态
 
@@ -32,7 +34,13 @@
 
 - **口径是「成功批改次数」**：只有拿到合法批改结果并落库前才 +1（`quota_events`），失败不扣。
 - 计数与规则在**本 Worker**（`src/utils/quota.ts`），不在 billing：成与否、一稿/二稿/三稿、每天一篇这些语义只有业务库知道。
-- 登录用户免费通道 10 次/日；游客免费通道 3 次/日（= 每天一篇 × 一稿二稿三稿，每稿一次）。**游客 LongCat 体验档 1 次/日**（kind='longcat' 独立计数，不占 3 次；并发双花由 0006 部分唯一索引硬拦）。付费档（DeepSeek/credit）、LongCat 限时免费档（登录用户）与自备 Key **不占次数**。
+- **数值单源 = `system_settings.quota_config`（2026-11-27 起）**：游客/登录用户的每日次数、篇数、稿数、OCR 次数、
+  LongCat 次数、IP 兜底与 billing 标签组档位全部来自这张表，管理员在 `/admin` 页可视化修改（`src/utils/config-store.ts`，
+  isolate 缓存 60s）。代码里的 `DEFAULT_QUOTA_CONFIG` 只是缺行/坏 JSON 时的回落值——**不要再把数字硬编码回 quota.ts**，
+  错误文案里的数字也必须取自配置。
+- 默认档位：登录用户免费通道 10 次/日；游客免费通道 3 次/日（= 每天一篇 × 一稿二稿三稿，每稿一次）。**游客 LongCat 体验档默认 1 次/日**（kind='longcat' 独立计数，不占 3 次；次数来自 quota_config，并发双花由 0008 的「游客每稿一条 review/longcat 计数」部分唯一索引 + 路由层先插后验收敛）。付费档（DeepSeek/credit）、LongCat 限时免费档（登录用户）与自备 Key **不占次数**。
+- 标签组档位：登录用户命中的 billing 标签组（`user_group_members`）可覆盖每日批改上限，取 `max(member 默认, 命中组)`；游客不适用。
+- 「哪些车道算免费次数」不再枚举车道名：由 catalog 条目的 `tier !== 'paid'` 决定（`countsAsFree`），游客车道白名单由 `guestAllowed` 决定。
 - 免费档调 `billing.hold` 必须带 `skipQuota: true`：billing 已删除 writing 的 LLM 次数规则（`Yuer6327-billing/migrations/0002_quota_handoff.sql`），不带该参数会走「无价服务额度用尽 → 409」分支。
 
 ## 技术栈
@@ -69,9 +77,13 @@
 │   │   ├── essays.ts          # ★ 核心：作文+稿件 CRUD / 批改 / 精修 / 全文润色（挂 /api）
 │   │   ├── ocr.ts             # 双通道手写识别（vlm / baidu，挂 /api/ocr）
 │   │   ├── prompts.ts         # 提示词模板：按模式（genre）独立读写
-│   │   └── settings.ts        # BYOK（主模型+可选视觉模型）/ Agnes 切换（走 /internal/byok/set）
+│   │   ├── settings.ts        # BYOK（主模型+可选视觉模型）/ 切回平台免费通道（走 /internal/byok/set）
+│   │   └── admin.ts           # ★ 管理后台 API（挂 /api/admin）：authMiddleware + role==='admin'
+│   │                          #   服务端硬校验；额度走本库 quota_config，模型目录透传 billing
 │   ├── utils/
-│   │   ├── quota.ts           # ★ 批改次数额度（成功计数 / 游客规则 / 每日 10 次）
+│   │   ├── quota.ts           # ★ 批改次数额度（成功计数；数值全部来自 config-store，禁止再硬编码）
+│   │   ├── config-store.ts    # ★ 运行时配置：quota_config（游客/登录/标签组档位）+ platformInfo
+│   │   │                      #   60s isolate 缓存；管理写后本实例立即失效
 │   │   ├── ai.ts              # ★ callAI 调用层：多端点 failover、response_format 回退、
 │   │   │                      #   40s 单次超时 + 90s 总预算、extractJSON 容错、friendlyAIError 中文化
 │   │   ├── prompts.ts         # ★ 全部提示词：上海高考大作文默认模板（用户框架）、
@@ -85,7 +97,8 @@
     ├── index.html + js/index.js       # 作文列表 + 新建（图片压缩上传）
     ├── essay.html + js/essay.js       # ★ 工作台：稿件 Tabs / OCR 确认 / 批改渲染 /
     │                                  #   高亮标注 / 选段精修 / 全文润色 / 提示词覆盖
-    ├── settings.html + js/settings.js # AI 配置（Agnes/BYOK+视觉模型）+ 提示词模板编辑
+    ├── settings.html + js/settings.js # AI 配置（平台免费通道/BYOK+视觉模型）+ 提示词模板编辑
+    ├── admin.html + js/admin.js       # ★ 管理后台：模型与车道 / 免费额度 / 用量 / 审计
     ├── login.html / register.html + js/auth.js
     ├── js/api.js              # 统一客户端 + toast/压缩/compressImageFile/renderBold
     ├── js/silk.js             # ★ 客户端 SWR 缓存层：身份隔离 sessionStorage + 指纹比对 +
@@ -103,15 +116,19 @@
 - `reviews`：draft_id, result(JSON=ReviewResult), model, **reviewed_text（批改时稿件快照，稿件后改不影响已出报告）**, meta(耗时/attempts/token/未定位问题统计), created_at
 - `polishes`：mode(fragment/full), fragment, instruction, result
 - `prompt_templates`：PRIMARY KEY(user_id, **genre**) —— 每个模式一行、独立保存与恢复；内置默认在代码里
-- `quota_events`（0002）：user_id, day(北京日期), kind(review/ocr), essay_id, draft_id —— **成功**才写一行，额度状态/门禁都由它算
+- `quota_events`（0002）：user_id, day(北京日期), kind(review/ocr/longcat), essay_id, draft_id —— **成功**才写一行，额度状态/门禁都由它算
+- `system_settings`（0007）：key/value JSON —— 目前只有 `quota_config`（额度数值单源，管理员在 `/admin` 改；60s isolate 缓存）
+- `admin_audit`（0007）：actor/action/target/before/after —— 配置面变更溯源（与 billing 的 `catalog_audit` 同构）
 
 ## AI 调用约定（改代码前必读）
 
-- **双通道**：Agnes 免费层（`AGNES_BASE_URLS` 双端点 failover，`agnes-3.0-flash` **原生支持图像 URL 输入**，手写 OCR/看图批改开箱即用）/ BYOK（用户 Key+端点+模型）。未配 Key 默认走 Agnes。
-- **限流**：`aiRateLimit` 中间件（Agnes 用户 18 RPM/人）+ `agnesGlobalRateHit()` 全局桶；1015（Cloudflare 挡端点）按 retry-after 排班，预算内（≤12s）就地等，超预算快速失败回传秒数。
+- **双通道**：平台车道（默认 = catalog `default_lane`，当前 InternAI DeepSeek V4.1 Flash；端点/密钥/显示名全部由 billing 目录单源下发）/ BYOK（用户 Key+端点+模型）。`agnes` 是独立可选车道（`AGNES_BASE_URLS` 双端点 failover，`agnes-3.0-flash` **原生支持图像 URL 输入**），同时承担预清洗/盲评等辅助调用。未显式选择车道时：平台默认是 `free` 且用户已配 BYOK → `byok`，否则按平台默认。
+- **限流**：`aiRateLimit` 中间件（18 RPM/人）+ `agnesGlobalRateHit()` 全局桶（按 catalog `provider === 'agnes'` 判定，含自定义服务）；1015（Cloudflare 挡端点）按 retry-after 排班，预算内（≤12s）就地等，超预算快速失败回传秒数。
 - **图片**：客户端 `compressImageFile`（长边≤1600、≤300KB/张、≤3 张）→ data URL；服务端 `validImages` 复验。
 - **批改调用**：题目带图时走 `getVisionConfig` + contentParts（text + images）；调用后 `sanitizeReview` 校验，失败附错误信息**严格重试一次**，仍失败 502 带 details。
 - **额度与计费**：批改前 `checkReviewGate`（免费档才判次数）；成功结果与 `quota_events` 计次必须同一 `DB.batch` 事务提交，游客同稿由唯一索引拦住并发重复。`billing.hold` 对免费档传 `skipQuota: true`（付费档照常预扣）。重试/失败的中间成本不计次。
+- **免费/付费车道的判定口径（2026-11-27 起）**：不看车道名，看 catalog 条目的 `tier` / `price`——`countsAsFree = tier !== 'paid'`（决定计次/`skipQuota`），0 元车道 = `price === null`（决定 hold 是否 fire-and-forget）。游客可选车道 = `guestAllowed === true`。新增车道只改 billing，本仓不得再枚举车道名。
+- **默认模型 / 免费模型**：`defaultLane()` 读 billing `default_lane` 并校验车道仍存在（切换免费模型会让旧服务失去 lane，必须回落 `'free'`）；`free_service_id` 在 billing 侧把目标服务归一为 `lane='free'`，本仓 `resolveLane('free')` 无需感知具体服务商。
 - **响应格式**：`response_format: json_object`，Agnes 模型自动跳过（不支持该参数，失败一次后缓存跳过）。
 - **提示词占位符**：`{topic} {essay} {word_count} {previous_feedback}`，`fillTemplate` 替换；`{essay}` 为必填项（保存模板时强校验）。
 
@@ -147,7 +164,7 @@
 
 ### 版本参数卫生
 
-静态文件内容变了 → **装载它的 URL/ import 说明符的 `?v=` 必须同步 bump**（否则回访浏览器的旧副本 import 旧 api.js URL → 同一模块双实例化 → sessionCache 分裂/游客 wg cookie 双发）。2026-11-22 起：api.js/index/settings/admin/auth/export/pdf-report/word-report = `20261122a`，**swup.js/style.css = `20261122b`**（单向推屏编排 + no-reveal 入场压制），essay.js（用户 99412fa 占用 20261122a 后递增）= `20261122c`；silk.js 未改动保持 `20261121a`，theme.js 保持 `20261027c`。改 api.js 时必须全量 grep 它的 import 说明符（9 处）。
+静态文件内容变了 → **装载它的 URL/ import 说明符的 `?v=` 必须同步 bump**（否则回访浏览器的旧副本 import 旧 api.js URL → 同一模块双实例化 → sessionCache 分裂/游客 wg cookie 双发）。2026-11-27 起：api.js/index/settings/admin/auth/essay/swup/export/pdf-report/word-report = `20261127a`（管理后台 + 额度/车道动态化使这些模块全部改动）；style.css 未改动保持 `20261122b`，silk.js 保持 `20261121a`，theme.js 保持 `20261027c`。改 api.js 时必须全量 grep 它的 import 说明符（9 处）。
 
 ## 安全约定（改代码前必读）
 
@@ -160,6 +177,7 @@
 | CORS | 白名单反射（自身源 + `FRONTEND_ORIGIN` 逗号列表） | `FRONTEND_ORIGIN="*"` 现在表示"仅同源"，不再反射任意 Origin；响应带 `Vary: Origin` |
 | CSRF | 非 GET 请求校验 Origin/Referer 同源 | 无 Origin 的请求（curl/服务端）放行，认证仍靠 Cookie |
 | 调试后门 | `GET /api/auth/dev-session` | 单门禁：`.dev.vars` 里 `ENABLE_DEV_SESSION=1` 即发测试 cookie `s=test-cookie-1`（HttpOnly+Secure；该值是否有效由会话校验端 auth dev / 本地 stub 判定）；生产永不配置该变量 → 恒 404。**不要用 Host 判断**：`wrangler dev` 会把请求 URL/Host 重写成 `routes` 里的生产域名 |
+| 管理面 | `/api/admin/*`（2026-11-27 起） | **服务端硬校验** `authMiddleware` + `role === 'admin'`（403 `admin_required`）；写操作 30 次/分钟限流；模型目录写操作透传 billing `/internal/catalog-admin/*`（沿用 WRITING 令牌，billing 侧落 `catalog_audit`），额度写操作落本库 `admin_audit`。**不要只靠前端判 role** |
 | 计费 | `hold → settle/release`（令牌：本仓只持 `WRITING_INTERNAL_TOKEN`，billing `/admin/*` 已对本仓关闭，管理入口迁统一认证后台） | **入参校验必须放在 `hold` 之前**，否则 400 早退会留下未释放的冻结额度（要等 cron 过期才对账）；免费档带 `skipQuota`，次数由 `quota_events` 计；**免费/0 元车道（免费档、游客 LongCat）hold 为 fire-and-forget**（`executionCtx.waitUntil` + catch 记日志，仅作 billing 侧 0 元用量统计，billing 宕机不影响批改）；付费车道 hold 失败 fail-closed（503/402） |
 | 入参 | 自增 id 统一走 `parseId()`；文本长度封顶 | 新增/修改稿件同为 `MAX_ESSAY_CHARS`；BYOK 端点只允许 https（本地环回除外） |
 | 提示词注入 | `utils/injection.ts` 三层：入库剥不可见字符 → 规则族检测（只标记不硬拦）→ 高置信时 datamark + 服务端分项硬顶 ≤8/≤8/≤3 | **威胁模型是"用户本人就是攻击者"**（学生给自己刷分），所以措辞类防御不算边界，真边界是 `sanitizeReview` 的钳制。详见 `docs/INJECTION.md`；改规则后必跑 `npm run inj:test` |

@@ -19,7 +19,7 @@
 - **原文错误高亮**：批改结果直接标注在你自己的原文上，点击跳转问题卡片（类型 / 分析 / 修改句）；修改后全文以粗体标出升级点
 - **拍照即转文字**：手写稿拍照上传（≤3 张），大模型视觉逐字转写（保留原始错误，不擅自纠错）+ 书写质量评分，转写结果可编辑确认后再批改；图画/图表作文可看图批改
 - **片段精修 / 全文润色**：选中任意句子给三个升级版本（稳妥改进 / 高级句式 / 范文级）；整篇范文级改写逐段对照，均可采纳为新稿件继续磨
-- **游客零门槛**：不登录即可试用——LongCat 高分模型每日 1 次 + 免费通道 3 次（一稿/二稿/三稿各一次），仅拍照识别受限
+- **游客零门槛**：不登录即可试用——LongCat 高分模型每日 1 次 + 免费通道 3 次（一稿/二稿/三稿各一次），仅拍照识别受限；额度与模型均可在 `/admin` 调整
 - **报告导出**：Word（.docx）/ PDF，含全部稿件、批改详情与进步对比
 - **注册即送一篇完整示例**：预烘焙的一稿 → 批改 → 二稿 → 进步对比 → 精修样例，零 AI 调用看懂全流程
 
@@ -36,9 +36,9 @@
 | 后端 | Cloudflare Workers + Hono 4（TypeScript，入口 `src/index.ts`） |
 | 数据库 | Cloudflare D1（SQLite），幂等迁移 `migrations/` + `scripts/migrate.js` |
 | 前端 | `public/` 原生 HTML/CSS/JS（ES Modules，**无构建步骤**），自研 swup SPA 路由 |
-| 认证 | 统一认证平台 auth.yuer6327.top（同根域共享 `s` cookie，本库直查其 `auth-db` sessions 表；**无本地登录接口**） |
+| 认证 | 统一认证平台 auth.yuer6327.top（同根域共享 `s` cookie；会话校验走 Service Binding `AUTH` 的 `POST /internal/validate`；**无本地登录接口**） |
 | 计费/模型库 | 独立仓库 `Yuer6327-billing`（Service Binding `BILLING`），本仓库钱包/预扣费/模型目录全部经它 |
-| AI | OpenAI Chat Completions 兼容；车道（lane）模型——`free`（Agnes）/ `longcat` / `deepseek` / `byok` |
+| AI | OpenAI Chat Completions 兼容；车道（lane）模型——`free`（默认免费通道：InternAI DeepSeek V4.1 Flash）/ `agnes`（Agnes 3.0 Flash）/ `longcat` / `deepseek` / `byok` |
 
 核心业务流：作文（essays）→ 稿件（drafts，version 1/2/3…）→ 批改（reviews，SSE 流式）→ 精修/润色（polishes）→ 导出。游客身份 = cookie `wg`（`user_id = guest:<id>`），登录后自动接管游客数据。
 
@@ -47,7 +47,7 @@
 1. **北京时间（UTC+8）**：一切业务日期用 `beijingDay()`（`Asia/Shanghai`）归日；SQL 归日一律 `date(created_at, '+8 hours')`。禁纯 UTC 日期。
 2. **额度口径是「成功批改次数」**：只有拿到合法批改结果并落库的**同一 `DB.batch` 事务**里才写 `quota_events`（`src/utils/quota.ts`）；失败路径绝不计次。游客「每稿一次」靠唯一索引 + 条件插入硬约束，不靠先查后写。
 3. **billing.hold 前必须完成全部入参校验**：hold 之后的早退会留下未释放冻结额度（等 cron 对账才回滚）。免费档/LongCat 对游客传 `skipQuota: true` 之外的车道口径见 `src/routes/essays.ts` 注释；LongCat 对登录用户不占次数、对游客独立计 1 次/日。
-4. **模型库单源 = billing catalog**（`/internal/catalog` 下发）：加模型只改 billing 仓库 `catalog.ts` 一处；本仓库 `HARDCODED_LANES` 仅 `free`/`byok` 两个伪车道，前端 LongCat 默认项为展示硬编码、启停仍归 catalog。禁在本仓库枚举车道表。
+4. **模型库单源 = billing catalog**（`/internal/catalog` 下发）：加模型只改 billing 仓库 `catalog.ts` 一处。本仓库 `HARDCODED_LANES` 只剩 `byok`；`free` 是稳定车道契约（前端 value / 游客车道 / 次数门禁），具体服务商由 catalog 里 `lane='free'` 的条目决定（2026-11-23 起 = `llm:internai-flash`），换服务商不改本仓代码。前端 LongCat 默认项为展示硬编码、启停仍归 catalog。禁在本仓库枚举车道表。
 5. **CSP 内联脚本走 sha256 白名单**：改了 `public/*.html` 里的 `<script>` 必须先 `npm run csp:hash` 更新 `src/middleware/security.ts` 的 `INLINE_SCRIPT_HASHES`，否则 `npm run csp:check`（CI 已接）必挂。只改文本/标签不影响哈希。
 6. **静态资源必须过 Worker**：`wrangler.toml` 的 `[assets] run_worker_first = true` 不能关，否则安全头对 HTML 全部失效（本地 `wrangler dev` 同样如此，别只看配置文件就以为生效）。
 7. **提示词注入的真边界是 `sanitizeReview`**（`src/utils/validate.ts`）：威胁模型是「学生本人给自己刷分」，措辞类防御只标记不硬拦；改注入规则后必跑 `npm run inj:test`。
@@ -82,7 +82,7 @@ cd ../english-writing-assistant && node node_modules/wrangler/bin/wrangler.js de
 
 本地无真实 Agnes key 时，可临时把 billing `catalog.ts` 的 agnes `baseUrl` 指向 `.wrangler/mock-llm.cjs`（返回合法批改 JSON），**测完必须还原**。curl 访问本机加 `--noproxy '*'`（本机有全局代理）。
 
-**登录联调**：本地 AUTH_DB 与生产隔离。配好 `ENABLE_DEV_SESSION=1` 后浏览器访问 `/api/auth/dev-session` 拿 `s=test-cookie-1`（需先按 CLAUDE.md「本地联调统一认证」在本地 auth-db 造 users/sessions 表与测试会话行）。注意 `wrangler dev` 会把请求 Host/Origin 重写成生产域名——按 Host 判断环境必失败，用环境变量开关。
+**登录联调**：配好 `ENABLE_DEV_SESSION=1` 后浏览器访问 `/api/auth/dev-session` 拿 `s=test-cookie-1`；会话校验走 auth Worker（本地 wrangler dev registry，service 名必须是 `auth`），auth 未就绪时用 `.dev.vars` 的 `DEV_AUTH_URL` 指向本地 stub（实现 `POST /internal/validate`，见 CLAUDE.md「本地联调统一认证」）。注意 `wrangler dev` 会把请求 Host/Origin 重写成生产域名——按 Host 判断环境必失败，用环境变量开关。
 
 ## 常用命令
 
@@ -99,20 +99,21 @@ npm run deploy         # 部署（自动维护 writing.yuer6327.top/* 路由）
 
 | 端点 | 说明 |
 |---|---|
-| `GET /auth/me` | 会话 + 额度（`quota.longcat_used/limit` 为游客 LongCat 余量）；恒 200 |
-| `GET/POST /essays` | 作文列表（注册用户首访惰性预置示例；游客不预置）/ 新建（游客 1 篇/日） |
-| `POST /essays/:id/drafts` | 建稿（游客每篇 ≤3 稿）；`PUT/DELETE /drafts/:id` |
-| `POST /drafts/:id/review` | 批改，**SSE 流式**（10s 心跳，最终 `data: {status, body}`）；请求体 `model_id`：`longcat`（默认）/`free`/目录短名/`byok`；游客仅 `longcat`/`free` |
+| `GET /auth/me` | 会话 + 额度（`quota.longcat_used/limit` 为游客 LongCat 余量）+ `platform`（默认车道 / 免费车道名 / 游客可用车道）；恒 200 |
+| `GET/POST /essays` | 作文列表（注册用户首访惰性预置示例；游客不预置）/ 新建（篇数上限见 `quota_config`） |
+| `POST /essays/:id/drafts` | 建稿（每篇稿数上限见 `quota_config`）；`PUT/DELETE /drafts/:id` |
+| `POST /drafts/:id/review` | 批改，**SSE 流式**（10s 心跳，最终 `data: {status, body}`）；请求体 `model_id`：`free`/目录短名/`byok`，缺省取平台默认车道；游客仅 `platform.guest_lanes` 内的车道 |
 | `POST /essays/:id/polish` | 精修（fragment）/全文润色（full），需登录 |
-| `POST /ocr` | 手写识别：`mode='vlm'`（需登录）/'baidu'（游客 3 次/日） |
+| `POST /ocr` | 手写识别：`mode='vlm'`（需登录）/'baidu'（游客次数见 `quota_config`） |
 | `/prompts` `/settings` | 提示词模板（按题型 genre 独立）/ BYOK 配置 |
-| `/billing/*` | 余额/兑换/用量/管理组（role=admin） |
+| `/billing/*` | 余额/兑换/用量（管理入口统一在 `/admin` 与统一认证后台） |
+| `/admin/*` | 管理后台（服务端 `role==='admin'` 硬校验）：模型/车道/默认模型/免费模型/免费额度/审计 |
 
 ## 扩展指南
 
 - **新增题型（genre）**：`src/utils/prompts.ts` 注册 `GENRES` + `DEFAULT_PROMPTS[genre]` → 前端下拉加 option；提示词 UI 按 `GENRES` 自动长出。注意 `validate.ts` 分项区间目前按 10/10/5 硬编码，新分制需参数化。
-- **新增模型车道**：只改 billing 仓库 `catalog.ts`（price/thinkingBudget/maxOutputFactor/budgetMs 等全部单源），本仓库零改动；`DISABLED_SERVICES` 控制启停。
-- **游客限额调整**：全部常量在 `src/utils/quota.ts`；LongCat 日额度并发硬约束在 `migrations/0006_guest_longcat.sql` 的部分唯一索引。
+- **新增模型车道**：在 `/admin` 页可视化新增（写入 billing `custom_services`），或改 billing 仓库 `catalog.ts`（price/thinkingBudget/maxOutputFactor/budgetMs 等全部单源），本仓库零改动；`DISABLED_SERVICES` 仍可强制停用。
+- **游客/登录额度调整**：`/admin` 页「免费额度」可视化修改（`system_settings.quota_config`，60s isolate 缓存），含标签组档位；代码里的 `DEFAULT_QUOTA_CONFIG` 只是缺行时的回落值，不要再把数字硬编码回 `src/utils/quota.ts`。游客「每稿一次」与 LongCat 日额度的并发硬约束在 `migrations/0008_guest_longcat_quota.sql` 的部分唯一索引 + `src/routes/essays.ts` 的先插后验守卫。
 
 ## 部署
 

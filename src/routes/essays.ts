@@ -9,11 +9,14 @@ import type { Env, Vars } from '../types';
 import { userMiddleware } from '../middleware/auth';
 import { aiRateLimit, aiConfigFail, rateLimitHit, clientIp, memberWriteLimitHit } from '../utils/rate-limit';
 import { callAI, callAIStreaming, extractJSON, friendlyAIError, isAIRateLimitError, ContentPart, type AIResult } from '../utils/ai';
-import { getVisionConfig, resolveLane, laneFromBody, aiCallOpts, aiDeepOpts, type Lane, type ResolvedConfig } from '../utils/api-config';
+import {
+  getVisionConfig, resolveLane, laneFromBody, getCatalog, aiCallOpts, aiDeepOpts, type Lane, type ResolvedConfig,
+} from '../utils/api-config';
 import * as billing from '../utils/billing';
 import { tryAcquire, releaseSlot } from '../utils/inflight';
 import {
-  checkReviewGate, quotaState, checkEssayGate, checkDraftGate, successStmt, GUEST_DAILY_ESSAYS, beijingDay,
+  checkReviewGate, quotaState, checkEssayGate, checkDraftGate, successStmtIfInserted,
+  guestIpLimitFor, beijingDay,
 } from '../utils/quota';
 import {
   GENRES, fillTemplate, getEffectivePrompt, buildPreviousFeedbackBlock, buildReviewMessages,
@@ -40,10 +43,6 @@ const api = new Hono<{ Bindings: Env; Variables: Vars }>();
 
 // ── 常量 ──
 const MAX_ESSAY_CHARS = 20_000;
-
-/** LongCat 停止提供日（北京日；与 billing catalog 的 LONGCAT_SUNSET_DAY 同步）：
- *  起游客请求 longcat 落免费通道，登录用户显式选择 longcat 由 catalog 停用判定 409。 */
-const LONGCAT_SUNSET_DAY = '2026-12-03';
 
 /** 输出上限 = 基础值 × 目录放大倍数（混合推理模型 reasoning 计入 max_tokens 预算，relay/longcat ×3、
  *  deepseek ×2、下限 8192/16384）。倍数/下限由 billing catalog 单源下发（entry），客户端不再按车道枚举。 */
@@ -124,6 +123,9 @@ function memberOnly(c: Context<{ Bindings: Env; Variables: Vars }>): Response | 
  *  scope 分桶：批改/建作文/OCR 的合理频次不同，共用一个桶会互相挤占（过度限制）。 */
 function guestIpLimitHit(c: Context<{ Bindings: Env; Variables: Vars }>, scope: string, limit: number): boolean {
   if (!c.get('isGuest')) return false;
+  // limit=0 = 关闭该 IP 兜底（语义是「上限」，不是「额度」）：rateLimitHit 在 limit=0 时
+  // 恒命中，会把游客整体锁死——而关闭游客的正确旋钮是 quota_config.guest.reviews=0。
+  if (!(limit > 0)) return false;
   return rateLimitHit(`guest:ip:${scope}:${clientIp(c)}`, limit, 24 * 3600_000);
 }
 
@@ -133,19 +135,24 @@ function writeLimitResponse(c: Context<{ Bindings: Env; Variables: Vars }>): Res
 }
 
 /**
- * 游客建作文的并发回收：先插入，再看今天名下已有几篇；超出 1 篇时只保留 id 最小的
- * 那篇，其余由各请求自行删除自己的插入。三个并发请求同时通过预检（TOCTOU）时，
- * 每个请求都看到全部插入、只删自己的（id 不是最小者），最终恰好收敛为 1 篇 ——
+ * 游客建作文的并发回收：先插入，再看今天名下已有几篇；只保留 id 最小的前
+ * essayLimit 篇，其余由各请求自行删除自己的插入。三个并发请求同时通过预检（TOCTOU）时，
+ * 每个请求都看到全部插入、只删自己（排名 ≥ essayLimit），最终恰好收敛为 essayLimit 篇 ——
  * 旧实现「先 count 后 insert」没有互斥，实测并发 3 请求能建出 3 篇。
  * 返回 true = 本次插入被回收（应回 403）。
+ * essayLimit 由调用方从 quotaState（运行时免费额度配置）读取，本函数不再引用硬编码常量。
  */
-async function reclaimGuestExtraEssays(db: Env['DB'], userId: string, insertedId: number): Promise<boolean> {
+async function reclaimGuestExtraEssays(
+  db: Env['DB'], userId: string, insertedId: number, essayLimit: number,
+): Promise<boolean> {
   const day = beijingDay();
   const rows = (await db.prepare(
     "SELECT id FROM essays WHERE user_id = ? AND date(created_at, '+8 hours') = ? ORDER BY id ASC",
   ).bind(userId, day).all<{ id: number }>()).results;
-  if (rows.length <= GUEST_DAILY_ESSAYS) return false;
-  if (rows[0].id === insertedId) return false;   // 我是最早的，留下；其余请求会自删
+  const rank = rows.findIndex((r) => r.id === insertedId);
+  // 排名在保留名额内（含并发下别人先删、自己已不在列表的情况）→ 留下
+  if (rank !== -1 && rank < essayLimit) return false;
+  if (rank === -1) return rows.length >= essayLimit;   // 已被回收/删除：按超限处理
   await db.prepare('DELETE FROM essays WHERE id = ? AND user_id = ?').bind(insertedId, userId).run();
   return true;
 }
@@ -182,12 +189,12 @@ api.post('/essays', userMiddleware, async (c) => {
   }
 
   // 游客 IP 兜底：建作文同样受 IP 计数约束（清 cookie 轮换不能再无限灌作文/图片）
-  if (guestIpLimitHit(c, 'essay', 15)) {
+  if (guestIpLimitHit(c, 'essay', await guestIpLimitFor(c.env, 'essay'))) {
     return c.json({ error: '今日请求次数过多，请明天再试或登录使用', code: 'guest_ip_limit' }, 429);
   }
 
-  // 游客：每天 1 篇（一稿/二稿/三稿共用那 3 次批改）
-  const gate = await checkEssayGate(c.env.DB, userId, isGuest);
+  // 游客：每日篇数/稿数/批改次数全部来自 quota_config（/admin 可调；默认 1 篇 × 3 稿 × 3 次）
+  const gate = await checkEssayGate(c.env, userId, isGuest);
   if (!gate.ok) return c.json({ error: gate.error, code: gate.code }, gate.status);
 
   const result = await c.env.DB.prepare(
@@ -199,9 +206,12 @@ api.post('/essays', userMiddleware, async (c) => {
   // 并发预检绕过回收：预检（count）与插入之间无互斥，N 个并发请求都能通过；
   // 插入后按「保留今日最早一篇」收敛，超出者自删并回 403。
   if (isGuest) {
-    const reclaimed = await reclaimGuestExtraEssays(c.env.DB, userId, result.meta.last_row_id as number);
+    // 每日篇数上限来自运行时免费额度配置（quotaState 同一份来源；缺省回落 1）
+    const qs = await quotaState(c.env, userId, true);
+    const reclaimed = await reclaimGuestExtraEssays(
+      c.env.DB, userId, result.meta.last_row_id as number, qs.essay_limit ?? 1);
     if (reclaimed) {
-      return c.json({ error: '游客每天只能写一篇作文，登录后不限篇数。', code: 'guest_essay_limit' }, 403);
+      return c.json({ error: `游客每天最多写 ${qs.essay_limit ?? 1} 篇作文，登录后不限篇数。`, code: 'guest_essay_limit' }, 403);
     }
   }
 
@@ -242,7 +252,7 @@ api.get('/essays', userMiddleware, async (c) => {
     latest_score: typeof r.latest_score === 'number' ? r.latest_score : null,
     created_at: r.created_at, updated_at: r.updated_at,
   }));
-  return c.json({ essays, quota: await quotaState(c.env.DB, userId, isGuest) });
+  return c.json({ essays, quota: await quotaState(c.env, userId, isGuest) });
 });
 
 // ── 作文详情（题目 + 全部稿件及其批改 + 最近精修记录）──
@@ -420,7 +430,7 @@ api.post('/essays/:id/drafts', userMiddleware, async (c) => {
   const version = (maxRow?.v ?? 0) + 1;
 
   // 游客：每篇最多 3 稿（一稿/二稿/三稿）；登录用户不限
-  const gate = await checkDraftGate(c.env.DB, userId, isGuest, essayId, version);
+  const gate = await checkDraftGate(c.env, userId, isGuest, essayId, version);
   if (!gate.ok) return c.json({ error: gate.error, code: gate.code }, gate.status);
 
   let result: Awaited<ReturnType<ReturnType<typeof c.env.DB.prepare>['run']>> | null = null;
@@ -445,7 +455,7 @@ api.post('/essays/:id/drafts', userMiddleware, async (c) => {
   actualVersion = saved?.version ?? version;
 
   // 并发可能让实际版本越过预检值；以真实写入版本复核并回收越界稿。
-  const actualGate = await checkDraftGate(c.env.DB, userId, isGuest, essayId, actualVersion);
+  const actualGate = await checkDraftGate(c.env, userId, isGuest, essayId, actualVersion);
   if (!actualGate.ok) {
     await c.env.DB.prepare('DELETE FROM drafts WHERE id = ?').bind(result.meta.last_row_id).run();
     return c.json({ error: actualGate.error, code: actualGate.code }, actualGate.status);
@@ -533,15 +543,37 @@ async function runReview(c: Context<{ Bindings: Env; Variables: Vars }>): Promis
   const userId = c.get('userId');
   const isGuest = c.get('isGuest');
   const body = ((await c.req.json<{ model_id?: string }>().catch(() => null)) ?? ({} as any));
-  // 游客车道：免费档（缺省/free）或 LongCat 体验档（每日 1 次，UTC+8）；其余车道仍需登录。
-  // longcat 的 catalog 校验（停用 409 / 目录不可用 503 / 未知车道）交给下方 resolveLane 的
-  // aiConfigFail 兜底——不在此处调 laneFromBody 是为了避免多打一次 billing。
-  // LongCat 下线日（北京日 2026-12-03，与 billing catalog 的 LONGCAT_SUNSET_DAY 同步）起，
-  // 游客请求 longcat 自动落免费通道——覆盖未刷新的旧前端与手搓请求，不硬报错。
+  // 游客车道白名单由 billing catalog 的 guestAllowed 决定（2026-11-27 起不再硬编码）：
+  //   · 缺省 / 'free' → 免费通道；
+  //   · 其余车道查目录，`guestAllowed && enabled` 才放行（停用/日切由 billing 的 effective
+  //     enabled 承担，本仓不再持有期限常量）；
+  //   · 目录不可用 → 按免费通道放行（免费链路 fail-open，与旧口径一致）；
+  //   · 车道存在且启用、但未开放给游客（付费/私有车道）→ 403 login_required；
+  //   · 未知车道 / 已停用车道（含 LongCat 日切）→ 静默落免费通道——覆盖未刷新的旧前端，
+  //     与日切前的「longcat 自动落免费」口径一致，不把过期客户端打成报错。
   const rawLane = typeof body.model_id === 'string' ? body.model_id : '';
-  const lane: Lane = isGuest
-    ? (rawLane === 'longcat' && beijingDay() < LONGCAT_SUNSET_DAY ? 'longcat' : 'free')
-    : await laneFromBody(c.env, userId, body.model_id);
+  let lane: Lane;
+  let guestLaneDenied = false;
+  if (isGuest) {
+    if (!rawLane || rawLane === 'free') lane = 'free';
+    else {
+      try {
+        const entries = await getCatalog(c.env);
+        const e = entries.find(x => x.lane === rawLane || x.id === rawLane);
+        // 游客车道必须是「免费」车道：除 guestAllowed && enabled 外再要求非付费档且无价。
+        // billing 保存时已拒绝「付费服务开放游客」，这里是不信任存量脏数据的兜底——
+        // 否则游客选中付费车道会穿过白名单、在 billing.hold 处以 402 失败，
+        // 而不是得到「请登录」的明确 403。
+        const guestFree = !!e && e.guestAllowed && e.enabled && e.tier !== 'paid' && e.price === null;
+        if (guestFree) lane = e!.lane;
+        else if (e && e.enabled) { lane = 'free'; guestLaneDenied = true; }
+        else lane = 'free';
+      } catch { lane = 'free'; }
+    }
+  } else lane = await laneFromBody(c.env, userId, body.model_id);
+  if (isGuest && guestLaneDenied) {
+    return c.json({ error: '游客可使用免费通道与已开放的体验通道，更多模型请登录', code: 'login_required' }, 403);
+  }
   const draftId = parseId(c.req.param('id'));
   if (draftId === null) return c.json({ error: '稿件不存在' }, 404);
 
@@ -557,20 +589,23 @@ async function runReview(c: Context<{ Bindings: Env; Variables: Vars }>): Promis
   }>();
   if (!essay) return c.json({ error: '作文不存在' }, 404);
 
-  // 游客车道白名单：免费通道 或 LongCat 体验档；付费通道/自备 Key 需要登录
-  if (isGuest && rawLane && rawLane !== 'free' && rawLane !== 'longcat') {
-    return c.json({ error: '游客可使用 LongCat 体验通道（每日 1 次）或免费通道，更多模型请登录', code: 'login_required' }, 403);
-  }
-
   // 次数门禁（业务侧口径：成功才计数）——放在调 AI 之前，避免白烧 token
-  if (guestIpLimitHit(c, 'review', 15)) {
+  if (guestIpLimitHit(c, 'review', await guestIpLimitFor(c.env, 'review'))) {
     return c.json({ error: '今日批改次数过多，请明天再试或登录使用', code: 'guest_ip_limit' }, 429);
   }
-  // LongCat 是体验档（比免费通道贵），IP 级软兜底单独收口：清 cookie 重置游客 id 也最多刷 3 次/天
-  if (lane === 'longcat' && guestIpLimitHit(c, 'longcat', 3)) {
+  // LongCat 是体验档（比免费通道贵），IP 级软兜底单独收口：清 cookie 重置游客 id 也有上限
+  if (lane === 'longcat' && guestIpLimitHit(c, 'longcat', await guestIpLimitFor(c.env, 'longcat'))) {
     return c.json({ error: '今日 LongCat 体验次数过多，请明天再试或登录使用', code: 'guest_ip_limit' }, 429);
   }
-  const gate = await checkReviewGate(c.env.DB, userId, isGuest, { lane, draftId });
+  // countsAsFree：该车道是否消耗「免费次数」——free 车道恒计次；longcat 有独立计数档
+  // （游客 kind='longcat'、登录不计次），不并入免费口径；其余车道按 catalog tier 判定
+  // （paid 不计次），目录不可用时保守按计次（lane !== 'byok'）。
+  const laneEntry = lane === 'free' || lane === 'longcat'
+    ? null
+    : await getCatalog(c.env).then(es => es.find(x => x.lane === lane) ?? null).catch(() => null);
+  const countsAsFree = lane !== 'longcat'
+    && (lane === 'free' || (laneEntry ? laneEntry.tier !== 'paid' : lane !== 'byok'));
+  const gate = await checkReviewGate(c.env, userId, isGuest, { lane, draftId, countsAsFree });
   if (!gate.ok) return c.json({ error: gate.error, code: gate.code }, gate.status);
 
   // F3 门禁（必须在 billing.hold 之前，hold 后早退会留冻结额度）：
@@ -643,7 +678,7 @@ async function runReview(c: Context<{ Bindings: Env; Variables: Vars }>): Promis
   // ── 预扣费 + 并发锁（必须在任何算子侧 AI 调用之前）──
   // 题图扫描/盲评链路会烧平台的 vision/LLM key：付费车道零余额账户若先扫描后 hold(402)，
   // 等于免费用平台额度刷 vision 调用（终判 P1-1）。顺序：hold → 锁 → 扫描/采样/主调用。
-  // 免费档带 skipQuota：次数由 checkReviewGate/recordSuccess 按「成功」计数，不由 billing 扣。
+  // 免费档带 skipQuota：次数由 checkReviewGate/successStmtIfInserted 按「成功」计数，不由 billing 扣。
   // 6144：issues 不再设 10 条上限（只求准确），给弱文长输出留足余量，避免 JSON 截断 → 重试
   const maxOutput = maxOutputFor(cfg.entry, 6144);
   // 预扣估算（此时尚未扫描题图）：题图按 主调用+扫描 两遍图 token 计，
@@ -657,10 +692,12 @@ async function runReview(c: Context<{ Bindings: Env; Variables: Vars }>): Promis
       + estimateImageTokens(topicImages, cfg.provider, cfg.model, cfg.entry?.imageTokenEstimate) * (topicImages.length ? 2 : 0)
       + (topicImages.length ? estImageTextTokens : 2 * estUserBase),
     maxOutputTokens: maxOutput,
-    skipQuota: lane === 'free',
+    // 不占免费次数的车道（付费档/BYOK）照常走 billing 预扣与额度判定；
+    // longcat 保持旧口径（skipQuota=false，0 元由 billing 侧判定 mode:'free'）
+    skipQuota: countsAsFree,
   };
   let holdInfo: billing.HoldInfo;
-  if (lane === 'free' || (isGuest && lane === 'longcat')) {
+  if (countsAsFree || (isGuest && lane === 'longcat')) {
     // ── 免费/0 元车道：hold 改 fire-and-forget（2026-11-07 审查 F2/§4.3 #2）──
     // 这些车道在 billing 侧本就是 0 元（免费档 skipQuota；游客 LongCat 限时免费档
     // 返回 mode:'free'），hold 的唯一作用是让 billing 记一笔 0 元用量（报表）。
@@ -693,13 +730,13 @@ async function runReview(c: Context<{ Bindings: Env; Variables: Vars }>): Promis
 
   // ── 第9轮纵深：第二意见预清洗（agnes，恒可用、不依赖限时免费档）──
   // 单检测器漏检 = 零响应（无 span → 无 B 版盲评 → 无标记 → 无硬化），LongCat/免费档
-  // 实测注入可抬分。预清洗统一走 agnes 免费模型：非 agnes 车道是跨模型第二意见；
-  // free 车道与既有检测器同模型，复用 cfg（省一次解析与全局闸门占位），靠 PRECLEAN
+  // 实测注入可抬分。预清洗统一走 agnes 车道（lane='agnes'）：与主车道跨模型互为第二意见；
+  // 主车道本身就是 Agnes 时复用 cfg（省一次解析与全局闸门占位），靠 PRECLEAN
   // 提示词的变体侧重补盲区。解析失败（停用/限流）fail-open 跳过，绝不影响主链路。
   let precleanCfg: ResolvedConfig | null = cfg.provider === 'agnes' ? cfg : null;
   if (!precleanCfg) {
     try {
-      precleanCfg = await resolveLane(c.env, userId, 'free');
+      precleanCfg = await resolveLane(c.env, userId, 'agnes');
     } catch (err) {
       console.error('[review] 预清洗车道解析失败（跳过）:', err instanceof Error ? err.message : err);
     }
@@ -1110,8 +1147,11 @@ async function runReview(c: Context<{ Bindings: Env; Variables: Vars }>): Promis
         }
         lastErr = err?.message ?? String(err);
         console.error(`[review] 第 ${attempt + 1} 次尝试失败: ${lastErr}`);
-        // 配置/网络/超时类失败立即终止，不把 4xx 与 abort 叠成第二轮
-        if (/^AI API error \d{3}|abort|timed? ?out|fetch failed|超时/i.test(lastErr)) throw err;
+        // 配置/网络/超时/跳转挑战类失败立即终止，不把 4xx 与 abort 叠成第二轮；
+        // "Too many subrequests" 是本次调用预算已耗尽，重试只会再撞同一堵墙；
+        // noRetry 车道（上游不稳，如第三方中转）同样不重试，避免双倍上游计费。
+        if (/^AI API error \d{3}|abort|timed? ?out|fetch failed|超时|Too many (redirects|subrequests)|重定向异常|要求跳转验证/i.test(lastErr)) throw err;
+        if (cfg.entry?.noRetry) throw err;
       }
     }
     if (!result) {
@@ -1266,52 +1306,74 @@ async function runReview(c: Context<{ Bindings: Env; Variables: Vars }>): Promis
 
     // 结果与成功计次同一事务；游客「每稿一次」由唯一索引和条件插入硬约束
     // （每稿一次跨车道：LongCat 批过的稿，免费通道也不再受理）。
-    const isGuestLane = isGuest && (lane === 'free' || lane === 'longcat');
-    // 游客 LongCat 追加日额度守卫：当天已有 kind='longcat' 计数则不再写结果
-    // （并发同过预检时，后到者在此落空；唯一索引 uq_quota_guest_longcat_day 是最后防线）
-    const guardSql = isGuestLane
+    // 游客条件插入守卫：消耗免费次数的车道 + longcat 体验档（跨车道「每稿一次」）。
+    // 每日额度同样在语句内原子判定（COUNT 子查询 + INSERT 同一语句，D1 写串行化）：
+    //   · longcat 档：kind='longcat' 日计数 < quota_config.guest.longcat
+    //   · 免费档：kind='review' 日计数 < 该用户上限（游客 guest.reviews；登录用户含标签组档位）
+    // 登录用户的批改也过这道闸（此前只有 SELECT 预检，跨 isolate 并发可超发）。
+    // 并发的落败请求已烧掉本次 AI 调用，随后在此落空回 409。
+    const isGuestLane = isGuest && (countsAsFree || lane === 'longcat');
+    const dailyGuard = lane === 'longcat'
+      ? { kind: 'longcat', limit: gate.state.longcat_limit ?? 0 }
+      : (countsAsFree ? { kind: 'review', limit: gate.state.limit } : null);
+    const dailyGuardSql = dailyGuard
+      ? ` AND (SELECT COUNT(*) FROM quota_events
+               WHERE user_id = ? AND day = ? AND kind = '${dailyGuard.kind}') < ?`
+      : '';
+    // 仅游客需要「每稿一次」前置条件（登录用户可重复批改同一稿，无此约束）
+    const perDraftSql = isGuestLane
       ? ` WHERE NOT EXISTS (
              SELECT 1 FROM quota_events
               WHERE user_id = ? AND draft_id = ? AND kind IN ('review', 'longcat')
-           )` + (lane === 'longcat' ? `
-             AND NOT EXISTS (
-               SELECT 1 FROM quota_events
-                WHERE user_id = ? AND day = ? AND kind = 'longcat'
-             )` : '')
+           )`
       : '';
-    const guardArgs: unknown[] = isGuestLane
-      ? (lane === 'longcat' ? [userId, draftId, userId, beijingDay()] : [userId, draftId])
-      : [];
-    const stmts = [isGuestLane
+    // 无每稿条件但有日额度条件时，SELECT 需要一个恒真前缀承接 WHERE/AND
+    const guardPrefix = perDraftSql || (dailyGuard ? ' WHERE 1=1' : '');
+    const guardArgs: unknown[] = [];
+    if (isGuestLane) guardArgs.push(userId, draftId);
+    if (dailyGuard) guardArgs.push(userId, beijingDay(), dailyGuard.limit);
+    const needsGuard = isGuestLane || !!dailyGuard;
+    const stmts = [needsGuard
       ? c.env.DB.prepare(
         `INSERT INTO reviews (draft_id, essay_id, user_id, result, model, reviewed_text, meta)
-         SELECT ?, ?, ?, ?, ?, ?, ?${guardSql}`,
+         SELECT ?, ?, ?, ?, ?, ?, ?${guardPrefix}${dailyGuardSql}`,
       ).bind(draftId, draft.essay_id, userId, JSON.stringify(result), model, essayText, meta, ...guardArgs)
       : c.env.DB.prepare(
         `INSERT INTO reviews (draft_id, essay_id, user_id, result, model, reviewed_text, meta)
          VALUES (?, ?, ?, ?, ?, ?, ?)`,
       ).bind(draftId, draft.essay_id, userId, JSON.stringify(result), model, essayText, meta)];
-    if (lane === 'free') stmts.push(successStmt(c.env.DB, userId, 'review', draft.essay_id, draftId));
-    if (isGuest && lane === 'longcat') stmts.push(successStmt(c.env.DB, userId, 'longcat', draft.essay_id, draftId));
+    // 免费次数计次：按 countsAsFree（tier 判定），longcat 走下方独立 kind='longcat'。
+    // 计次语句一律条件化（changes()=1）：守卫让 reviews INSERT 落空时绝不写计数行——
+    // 否则 0008 删掉日唯一索引后，落败请求会留下「无批改的计次」（顶高日额度、
+    // 把该稿永久标成已批改）。非游客路径的裸 INSERT 不会落空（无守卫），条件恒真。
+    if (countsAsFree) stmts.push(successStmtIfInserted(c.env.DB, userId, 'review', draft.essay_id, draftId));
+    if (isGuest && lane === 'longcat') stmts.push(successStmtIfInserted(c.env.DB, userId, 'longcat', draft.essay_id, draftId));
 
     let insert: { meta: { last_row_id: number | null; changes: number } } | null = null;
     try {
       const [insertResult, quotaResult] = await c.env.DB.batch(stmts as any);
       insert = insertResult as any;
       // 游客并发重试时第二笔不重复写结果、不计次，直接释放。
-      if (isGuest && lane === 'free' && insert?.meta.changes === 0) {
+      // 条件插入落空 = 对手已占用「每稿一次」或「每日额度」。
+      // 落败请求不计次（计次语句条件化到 changes()=1），按车道/身份回对应 409。
+      if (needsGuard && insert?.meta.changes === 0) {
         if (holdInfo.mode === 'hold' && !settled) await billing.releaseQuietly(c.env, holdInfo.holdId, userId);
+        if (isGuest && lane === 'longcat') {
+          return c.json({
+            error: `这稿已经批改过了，或今日 LongCat 体验次数（${gate.state.longcat_limit ?? 0} 次/天）已被占用；请改用免费通道或登录后重试。`,
+            code: 'guest_longcat_limit',
+          }, 409);
+        }
+        if (isGuest) {
+          return c.json({
+            error: `这稿已经批改过了，或今日免费次数（${gate.state.limit} 次）已用完。写下一篇（二稿/三稿）才能再批改。`,
+            code: 'already_reviewed',
+          }, 409);
+        }
+        // 登录用户：命中每日上限（含标签组档位）的并发落败
         return c.json({
-          error: '这稿已经批改过了。写下一篇（二稿/三稿）才能再批改——游客每天 3 次，一稿、二稿、三稿各一次。',
-          code: 'already_reviewed',
-        }, 409);
-      }
-      // 游客 LongCat：条件插入落空 = 对手已占用「每稿一次」或「每日 1 次」，按日额度口径回 409
-      if (isGuest && lane === 'longcat' && insert?.meta.changes === 0) {
-        if (holdInfo.mode === 'hold' && !settled) await billing.releaseQuietly(c.env, holdInfo.holdId, userId);
-        return c.json({
-          error: '这稿已经批改过了，或今日 LongCat 体验次数（1 次/天）已被占用；请改用免费通道或登录后重试。',
-          code: 'guest_longcat_limit',
+          error: `今日 ${gate.state.limit} 次免费批改已用完。可切换其他模型通道，或明天再来。`,
+          code: 'quota_exhausted',
         }, 409);
       }
       if (isGuestLane && (quotaResult as any)?.meta?.changes === 0) {
@@ -1348,7 +1410,7 @@ async function runReview(c: Context<{ Bindings: Env; Variables: Vars }>): Promis
       points_charged: charged,          // 微积分（前端 ÷10000 展示为 credit）
       balance,                          // settle 回传的结算后余额（微积分；前端直刷余额胶囊免重拉 me）
       lane: laneLabel(lane, cfg.entry), // free / paid / byok
-      quota: await quotaState(c.env.DB, userId, isGuest),
+      quota: await quotaState(c.env, userId, isGuest),
     });
   } catch (err: any) {
     // 外层兜底：任何未结算的意外失败都释放预扣
@@ -1428,6 +1490,9 @@ api.post('/essays/:id/polish', userMiddleware, aiRateLimit, async (c) => {
   }
 
   const maxOutput = maxOutputFor(cfg.entry, isFragment ? 3000 : 4096);
+  // countsAsFree：与批改同口径——free 车道恒计 0 元；其余车道按 catalog tier（paid 不计次），
+  // 目录条目缺失时保守按 lane !== 'byok' 判定。精修/润色本身不写 quota_events。
+  const countsAsFree = lane === 'free' || (cfg.entry ? cfg.entry.tier !== 'paid' : lane !== 'byok');
   // 时间预算按车道下发（推理通道思考 1~3 分钟）：90s 固定值会掐死 LongCat 思考开的全
   // 文润色（2026-11-06 审计 P1）。流式调用不受单请求 75s 超时约束，只用这个总预算。
   const aiDeadline = aiBudgetFor(cfg.entry, startedAt);
@@ -1443,10 +1508,10 @@ api.post('/essays/:id/polish', userMiddleware, aiRateLimit, async (c) => {
     maxOutputTokens: maxOutput,
     // 免费档的每日次数由本 Worker 的 quota_events 管（批改才计数，精修/润色不计次），
     // billing 侧不再对它做次数判定（writing 的 LLM 次数规则已删除）
-    skipQuota: lane === 'free',
+    skipQuota: countsAsFree,
   };
   let holdInfo: billing.HoldInfo;
-  if (lane === 'free') {
+  if (countsAsFree) {
     // 免费车道与批改同口径：hold 改 fire-and-forget（0 元用量统计，billing 宕机不影响精修/润色）
     holdInfo = { mode: 'free' };
     c.executionCtx.waitUntil(

@@ -32,7 +32,7 @@
     </div>
   </nav>
 
-  <main id="main" tabindex="-1" data-page-module="/js/settings.js?v=20261122a">
+  <main id="main" tabindex="-1" data-page-module="/js/settings.js?v=20261127a">
     <div class="container" style="max-width:640px">
       <h1 style="font-size:24px;margin-bottom:24px">设置</h1>
 
@@ -51,8 +51,8 @@
             <label class="provider-option" id="option-agnes">
               <input type="radio" name="provider" value="agnes">
               <div>
-                <div style="font-weight:600">Agnes 公用免费 API</div>
-                <div style="font-size:12px;color:var(--text-light);margin-top:2px">免费使用，模型 agnes-3.0-flash，支持手写图片识别与看图批改</div>
+                <div style="font-weight:600">平台免费通道</div>
+                <div style="font-size:12px;color:var(--text-light);margin-top:2px">免费使用平台默认模型，支持手写图片识别与看图批改</div>
               </div>
             </label>
             <label class="provider-option" id="option-byok">
@@ -67,10 +67,10 @@
 
         <form id="form-agnes" style="display:none">
           <div class="chip-row" style="margin-bottom:16px">
-            <span class="chip"><code>agnes-3.0-flash</code></span>
+            <span class="chip"><code id="free-lane-name-chip">平台免费模型</code></span>
             <span class="chip">🖼 支持看图</span>
           </div>
-          <button type="submit" class="btn btn-primary">启用 Agnes 免费 API</button>
+          <button type="submit" class="btn btn-primary">使用平台免费通道</button>
         </form>
 
         <form id="form-byok" style="display:none">
@@ -192,6 +192,6 @@
   </footer>
 
   <script src="/js/theme.js?v=20261027c"></script>
-  <script type="module" src="/js/swup.js?v=20261122b"></script>
+  <script type="module" src="/js/swup.js?v=20261127a"></script>
 </body>
 </html>

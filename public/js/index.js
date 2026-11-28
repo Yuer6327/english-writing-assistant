@@ -1,11 +1,11 @@
 // ============================================================
 // index.js — 作文列表 + 新建作文（swup 管理：导出 init/cleanup）
-// 游客（未登录）也能用：每天 1 篇、一稿/二稿/三稿，共 3 次成功批改。
+// 游客（未登录）也能用：每天 1 篇、一稿/二稿/三稿（额度可在管理后台调整）。
 // ============================================================
 
 import {
   api, toast, getSession, loginHref, escapeHtml, formatBeijingTime, compressImageFile, gradeFor,
-} from './api.js?v=20261122a';
+} from './api.js?v=20261127a';
 import { silkScope, silkGet, silkPut, silkDrop, fpData, stampHtml, bindStamp } from './silk.js?v=20261121a';
 
 let generation = 0;
@@ -40,13 +40,23 @@ export async function init() {
   await loadEssays(gen);
 }
 
+const CN_NUM = ['一', '二', '三', '四', '五', '六', '七', '八', '九', '十'];
+
+/** 稿次序列文案（「一稿 · 二稿 · 三稿」）；缺省按 3 稿，额度由服务端下发。
+ *  额度可配到 200：超过十稿时中文序号不够用，回落「N 稿」数字表述。 */
+function draftSeqLabel(limit) {
+  const n = Math.max(1, limit ?? 3);
+  if (n > CN_NUM.length) return `${n} 稿`;
+  return CN_NUM.slice(0, n).map(c => `${c}稿`).join(' · ');
+}
+
 // ── 会话横幅：游客额度 / 登录态额度 ──
 function quotaChips(quota) {
   if (!quota) return '';
   if (quota.scope === 'guest') {
     return `<span class="chip accent">今日剩余 ${quota.remaining}/${quota.limit} 次批改</span>
       <span class="chip">每天 ${quota.essay_limit} 篇</span>
-      <span class="chip">一稿 · 二稿 · 三稿</span>`;
+      <span class="chip">${draftSeqLabel(quota.draft_limit)}</span>`;
   }
   return `<span class="chip accent">今日剩余 ${quota.remaining}/${quota.limit} 次免费批改</span>
     <span class="chip">付费通道不计次</span>`;
@@ -62,7 +72,7 @@ function renderBanner() {
   el.innerHTML = `<div class="session-bar session-guest">
     <span class="session-who">游客试用</span>
     ${quotaChips(session.quota)}
-    <a class="btn btn-primary btn-sm" href="${loginHref()}" rel="nofollow">登录（每天 10 次）</a>
+    <a class="btn btn-primary btn-sm" href="${loginHref()}" rel="nofollow">登录（每天 ${session.quota?.member_limit ?? 10} 次）</a>
   </div>`;
 }
 
@@ -82,7 +92,7 @@ function syncCreateAvailability() {
     && (quota.essay_used || 0) >= quota.essay_limit;
   submitBtn.disabled = blocked;
   submitBtn.textContent = blocked
-    ? '游客今天这篇已经建好了 · 登录后不限篇数'
+    ? `游客今天 ${quota.essay_limit} 篇已用完 · 登录后不限篇数`
     : '创建并进入工作台';
 }
 

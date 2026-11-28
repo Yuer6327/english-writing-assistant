@@ -70,7 +70,7 @@ settings.post('/api-keys', authMiddleware, async (c) => {
       await billing.byokSet(c.env, userId, { baseUrl: '', model: '', clear: true });
       // byok 状态翻转 → 立即失效本 isolate 的 config/默认车道缓存（跨 isolate 最多滞后 60s）
       invalidateUserConfig(userId);
-      return c.json({ ok: true, message: '已启用 Agnes 公用免费 API' });
+      return c.json({ ok: true, message: '已切换为平台免费通道' });
     }
 
     // ── BYOK：Key 留空则 billing 侧保留旧值 ──

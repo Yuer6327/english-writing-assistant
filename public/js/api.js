@@ -147,6 +147,21 @@ export const api = {
     redeem: (code) => request('/billing/redeem', { method: 'POST', body: JSON.stringify({ code }) }),
     usage: (limit = 50) => request(`/billing/usage?limit=${limit}`),
   },
+
+  // --- 管理后台（服务端 authMiddleware + role==='admin' 硬校验）---
+  // 模型目录写操作透传 billing /internal/catalog-admin/*，actor 由服务端注入；
+  // 错误码/状态（400 校验失败、409 被引用、402/503 计费不可用）由 request() 挂在 err 上
+  admin: {
+    overview: () => request('/admin/overview'),
+    // fresh 仅用于写后的局部刷新（击穿 billing 30s 目录缓存）；普通加载走缓存
+    services: (fresh = false) => request(`/admin/services${fresh ? '?fresh=1' : ''}`),
+    updateService: (id, payload) => request(`/admin/services/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(payload) }),
+    createService: (payload) => request('/admin/services', { method: 'POST', body: JSON.stringify(payload) }),
+    deleteService: (id) => request(`/admin/services/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+    updateDefaults: (payload) => request('/admin/defaults', { method: 'PUT', body: JSON.stringify(payload) }),
+    saveQuota: (quota) => request('/admin/quota', { method: 'PUT', body: JSON.stringify({ quota }) }),
+    audit: (limit = 50) => request(`/admin/audit?limit=${limit}`),
+  },
 };
 
 // ── Toast ──

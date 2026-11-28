@@ -7,8 +7,8 @@
 import {
   api, toast, getSession, loginHref, escapeHtml, renderBold, formatBeijingTime, countWords,
   compressImageFile, gradeFor, refreshBalancePill,
-} from './api.js?v=20261122a';
-import { openExportModal } from './export.js?v=20261122a';
+} from './api.js?v=20261127a';
+import { openExportModal } from './export.js?v=20261127a';
 import { silkScope, silkGet, silkPut, silkDrop, fpData, stampHtml, bindStamp } from './silk.js?v=20261121a';
 
 let generation = 0;
@@ -26,6 +26,7 @@ const SILK_STALE_MS = 10 * 60_000;   // 展示上限：超过 10 分钟的快照
 /** 会话：游客（未登录）只能用免费通道批改，其余 AI 功能需登录 */
 let isGuest = false;
 let sessionQuota = null;
+let platform = null;          // /api/auth/me 的 platform：默认车道 / 免费车道名 / 游客可用车道
 let sessionName = '';
 
 function busyButton(btn, label, hint = '') {
@@ -53,40 +54,41 @@ function setPanelControlsLocked(anchor, locked) {
   });
 }
 
-// ── 模型车道：longcat / free / byok 客户端硬编码（首屏零额外请求，billing 不可用时仍可用）；
-//    其余车道由 billing 模型库单源下发（/api/billing/me 的 models 数组，懒加载）──
+// ── 模型车道：'free' 是稳定契约（默认通道；具体服务商由 billing 模型库下发：
+//    /api/billing/me 的 models 里 lane='free' 那条）；
+//    游客不请求 billing，免费档显示名/默认车道/可用车道来自 /api/auth/me 的 platform；
+//    longcat/byok 仍是固定车道短名。 ──
 const laneInfo = { models: [], byokConfigured: false, loaded: false, balance: null };
 let reviewLane = null;       // 批改上次选择（内存记忆）
 let polishLane = null;       // 精修上次选择
 let lastCharge = null;       // { reviewId, points, lane } 本次批改消耗（renderReview 展示）
 
-// LongCat 停止提供日（北京日；与 billing catalog LONGCAT_SUNSET_DAY 同步）：
-// 到日即不再下发选项、默认车道切免费通道（游客）/DeepSeek 或免费通道（登录用户）
-const LONGCAT_SUNSET_DAY = '2026-12-03';
-function longcatSunsetPassed() {
-  return new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Shanghai' }) >= LONGCAT_SUNSET_DAY;
+/** 免费通道兜底显示名（billing 目录不可用/游客未拉目录时用；正常以平台下发的 free_lane_name 为准） */
+const FREE_LANE_NAME = '免费通道';
+function freeLaneName() {
+  return platform?.free_lane_name
+    || laneInfo.models.find(m => m.lane === 'free')?.displayName
+    || FREE_LANE_NAME;
 }
 
 async function loadLaneInfo() {
   if (laneInfo.loaded) return;
   // 游客没有钱包/自备 Key，不去碰计费接口（那会 401 触发整页跳登录）；
-  // 游客可选车道（LongCat / 免费通道）全部硬编码在 modelSelectHtml
+  // 游客可选车道来自 /api/auth/me 的 platform.guest_lanes
   if (isGuest) { laneInfo.loaded = true; return; }
   try {
     const me = await api.billing.me();
     laneInfo.models = Array.isArray(me.models) ? me.models.filter(m => m && m.lane && m.enabled) : [];
     laneInfo.byokConfigured = !!me.byok_configured;
-    laneInfo.balance = typeof me.balance === 'number' ? me.balance : null;  // 微点；默认车道判定用
+    laneInfo.balance = typeof me.balance === 'number' ? me.balance : null;  // 微点；余额胶囊展示用
     laneInfo.loaded = true;
   } catch { /* billing 不可用时仅显示硬编码车道（longcat/free/byok） */ }
 }
 
-/** LongCat 体验档是否可选：2026-12-03（北京日）起下线、一律不可选；
- *  游客不请求 billing，下线前恒可用（停用由服务端 409 兜底）；
- *  登录用户在 billing/me 返回且目录中无启用 longcat 时隐藏（模型库单源的启停仍归 billing）。 */
+/** LongCat 体验档是否可选：游客看 /api/auth/me 的 platform.guest_lanes 白名单；
+ *  登录用户看 billing 目录是否有启用的 longcat 条目（模型库单源的启停归 billing，日切/停用由服务端 409 兜底）。 */
 function longcatAvailable() {
-  if (longcatSunsetPassed()) return false;
-  if (isGuest) return true;
+  if (isGuest) return !!(platform?.guest_lanes || []).includes('longcat');
   return !laneInfo.loaded || laneInfo.models.some(m => m.lane === 'longcat');
 }
 
@@ -96,21 +98,27 @@ function longcatLeft() {
   return Math.max(0, sessionQuota.longcat_limit - (sessionQuota.longcat_used ?? 0));
 }
 
-/** 默认车道：已登录且 credit 余额 > 0 → DeepSeek（官key，目录在列才默认，避免 billing 不可用时误选付费档）；
- *  其余用户（游客 / 零余额）在下线日前默认 LongCat（游客需当日体验次数未用尽），下线后默认免费通道。 */
+/** 默认车道：由服务端 catalog 默认值下发（platform.default_lane），缺省免费通道。
+ *  **游客恒为免费通道**：全局默认可能是付费/BYOK 车道，游客没有这些选项（目录也不拉），
+ *  直接把 select 的 value 设成不存在的车道会让「显示第一项、提交空值」错位。
+ *  BYOK / 付费档需登录后显式选择。 */
 function defaultLane() {
-  if (!isGuest && laneInfo.balance > 0 && laneInfo.models.some(m => m.lane === 'deepseek')) return 'deepseek';
-  if (longcatAvailable()) {
-    if (!isGuest) return 'longcat';
-    if (longcatLeft() > 0) return 'longcat';
-  }
-  return laneInfo.byokConfigured && !isGuest ? 'byok' : 'free';
+  if (isGuest) return 'free';
+  const v = platform?.default_lane || 'free';
+  // 平台默认只是 free（未显式配置）时保留旧语义：已配置自备 Key → 默认 BYOK
+  // （BYOK 不计次，不能把这类用户静默切到免费通道吃每日次数）
+  if (v === 'free' && laneInfo.byokConfigured) return 'byok';
+  // 默认 BYOK 但用户没配 Key：选项不会渲染，必须回落免费通道（否则 select value 为空）
+  if (v === 'byok' && !laneInfo.byokConfigured) return 'free';
+  return v;
 }
 
-/** 车道值是否合法：硬编码 longcat（目录停用时不算）/free/byok + 目录下发的车道短名 */
+/** 车道值是否合法：游客看 platform.guest_lanes（管理员配置），登录用户看目录启停 + BYOK 状态 */
 function isKnownLane(v) {
   if (v === 'longcat') return longcatAvailable();
-  return v === 'free' || v === 'byok' || laneInfo.models.some(m => m.lane === v);
+  if (isGuest) return v === 'free' || !!(platform?.guest_lanes || []).includes(v);
+  if (v === 'byok') return laneInfo.byokConfigured;
+  return v === 'free' || laneInfo.models.some(m => m.lane === v);
 }
 
 /** 剩余免费次数徽标文案 */
@@ -120,21 +128,33 @@ function remainingLabel() {
 }
 
 /** 模型选择 <select> HTML（id 唯一）；value 归一到合法车道。
- *  LongCat 体验档硬编码（下线日前默认，2026-12-03 起不再下发），免费档硬编码其次（含服务端配额），
+ *  LongCat 体验档的可用性来自 platform.guest_lanes / 目录启停，免费档其次（含服务端配额），
  *  目录车道按 免费→付费 排序跟随其后，BYOK 恒在末位；默认车道见 defaultLane()。 */
 function modelSelectHtml(id, remembered) {
-  const lcName = laneInfo.models.find(m => m.lane === 'longcat')?.displayName || 'LongCat（免费）';
+  const lcName = laneInfo.models.find(m => m.lane === 'longcat')?.displayName
+    || platform?.guest_lane_options?.find(o => o.lane === 'longcat')?.display_name
+    || 'LongCat（免费）';
   if (isGuest) {
     const lcOk = longcatAvailable();
     const left = longcatLeft();
     // 体验次数用完/已下线后不再记忆 longcat（自动落回免费通道），避免选中即报错
     const value = remembered === 'longcat' && (!lcOk || left <= 0) ? 'free'
       : isKnownLane(remembered) ? remembered : defaultLane();
-    const lcSel = lcOk && value === 'longcat' ? ' selected' : '';
-    return `<select class="form-input" id="${id}" aria-label="模型通道" style="width:auto;padding:4px 8px;font-size:13px" title="${lcOk ? 'LongCat 每天 1 次体验；' : ''}免费通道每天 3 次（一稿/二稿/三稿各一次）">
-      ${lcOk ? `<option value="longcat"${lcSel}>${escapeHtml(lcName)} · ${left > 0 ? `今日剩 ${left} 次` : '今日已用完'}</option>` : ''}
-      <option value="free"${lcSel ? '' : ' selected'}>免费通道 · ${escapeHtml(remainingLabel())}</option>
-    </select>`;
+    // 游客可选车道由管理员配置（platform.guest_lane_options）：免费通道 + 已开放的体验车道。
+    // longcat 置顶（体验档入口），其余按后端顺序；名字/提示全部来自服务端，前端不硬编码。
+    const opts = (platform?.guest_lane_options || [{ lane: 'free', display_name: freeLaneName(), hint: null }])
+      .filter(o => o.lane !== 'longcat' || lcOk)
+      .sort((a, b) => (a.lane === 'longcat' ? -1 : b.lane === 'longcat' ? 1 : 0))
+      .map((o) => {
+        const sel = value === o.lane ? ' selected' : '';
+        const suffix = o.lane === 'longcat'
+          ? (left > 0 ? `今日剩 ${left} 次` : '今日已用完')
+          : remainingLabel();
+        return `<option value="${escapeHtml(o.lane)}"${sel}>${escapeHtml(o.display_name)} · ${escapeHtml(suffix)}</option>`;
+      }).join('');
+    const lcTitle = lcOk ? `LongCat 每天 ${sessionQuota?.longcat_limit ?? 1} 次体验；` : '';
+    const freeTitle = `免费通道每天 ${sessionQuota?.limit ?? 3} 次（${draftSeqLabel(sessionQuota?.draft_limit, '/')}各一次）`;
+    return `<select class="form-input" id="${id}" aria-label="模型通道" style="width:auto;padding:4px 8px;font-size:13px" title="${lcTitle}${freeTitle}">${opts}</select>`;
   }
   const value = isKnownLane(remembered) ? remembered : defaultLane();
   const catalogOpts = laneInfo.models
@@ -145,7 +165,7 @@ function modelSelectHtml(id, remembered) {
   const opts = [
     longcatAvailable()
       ? `<option value="longcat"${value === 'longcat' ? ' selected' : ''}>${escapeHtml(lcName)}</option>` : '',
-    `<option value="free"${value === 'free' ? ' selected' : ''}>免费通道（今日剩余 ${sessionQuota ? sessionQuota.remaining : '—'} 次）</option>`,
+    `<option value="free"${value === 'free' ? ' selected' : ''}>${escapeHtml(freeLaneName())} · 今日剩余 ${sessionQuota ? sessionQuota.remaining : '—'} 次</option>`,
     catalogOpts,
     laneInfo.byokConfigured
       ? `<option value="byok"${value === 'byok' ? ' selected' : ''}>我的 Key（自备）</option>` : '',
@@ -195,7 +215,7 @@ function showLoginPrompt(title, desc) {
       <div style="font-weight:600;font-size:16px;margin-bottom:10px">${escapeHtml(title)}</div>
       <div style="font-size:13px;color:var(--text-soft);line-height:1.8;margin-bottom:16px">${escapeHtml(desc)}</div>
       <div class="chip-row" style="justify-content:center;margin-bottom:18px">
-        <span class="chip">每天 10 次免费批改</span>
+        <span class="chip">登录后每天 ${sessionQuota?.member_limit ?? 10} 次免费批改</span>
         <span class="chip">不限篇数 · 不限稿数</span>
         <span class="chip">精修 / 润色 / 大模型识别</span>
       </div>
@@ -230,8 +250,17 @@ function handleBillingError(err) {
 
 const cnNum = ['一', '二', '三', '四', '五', '六', '七', '八', '九', '十'];
 
+/** 稿次序列文案（如「一稿二稿三稿」/「一稿、二稿、三稿」）；缺省按 3 稿。
+ *  额度可配到 200：超过十稿时中文序号不够用，回落「N 稿」数字表述。 */
+function draftSeqLabel(limit, sep = '') {
+  const n = Math.max(1, limit ?? 3);
+  if (n > cnNum.length) return `${n} 稿`;
+  return cnNum.slice(0, n).map(c => `${c}稿`).join(sep);
+}
+
 export function cleanup() {
   generation++;
+  platform = null;
   removeSelBtn();
   closeWbModal(null, true);
   if (delegatedBound) {
@@ -250,6 +279,7 @@ export async function init() {
   silkScope(session.id);
   isGuest = !session.logged_in;
   sessionQuota = session.quota || null;
+  platform = session.platform || null;
   sessionName = session.username || '已登录';
   laneInfo.loaded = false;
   laneInfo.models = [];
@@ -328,13 +358,13 @@ function renderSessionBanner() {
     ? (isGuest
       ? `<span class="chip accent">免费批改 ${q.remaining}/${q.limit} 次</span>
          ${q.longcat_limit != null && longcatAvailable() ? `<span class="chip accent">LongCat 体验 ${Math.max(0, q.longcat_limit - (q.longcat_used ?? 0))}/${q.longcat_limit} 次</span>` : ''}
-         <span class="chip">一稿二稿三稿 · 每稿一次</span>`
+         <span class="chip">${draftSeqLabel(q.draft_limit)} · 每稿一次</span>`
       : `<span class="chip accent">今日剩余 ${q.remaining}/${q.limit} 次免费批改</span>
          <span class="chip">${longcatAvailable() ? 'LongCat / ' : ''}付费通道不计次</span>`)
     : '';
   el.innerHTML = isGuest
     ? `<div class="session-bar session-guest"><span class="session-who">游客试用</span>${chips}
-         <a class="btn btn-primary btn-sm" href="${loginHref()}" rel="nofollow">登录（每天 10 次）</a></div>`
+         <a class="btn btn-primary btn-sm" href="${loginHref()}" rel="nofollow">登录（每天 ${sessionQuota?.member_limit ?? 10} 次）</a></div>`
     : `<div class="session-bar"><span class="session-who">${escapeHtml(sessionName)}</span>${chips}</div>`;
 }
 
@@ -607,7 +637,7 @@ function renderDraftPanel() {
             : `${modelSelectHtml('review-model-select', reviewLane)}
                <button class="btn btn-primary ${reviewPending ? 'btn-busy' : ''}" id="btn-review" style="padding:5px 12px;font-size:13px" ${reviewPending ? 'disabled title="预计约 1 分钟"' : (reviewExhausted ? 'title="今日免费次数已用完，点一下试试可切换的通道"' : '')}>${reviewPending ? '<span class="spinner spinner-sm"></span><span>批改中</span><span class="busy-time">约 1 分钟</span>' : (rv ? '重新批改' : '开始批改')}</button>
                <button class="btn" id="btn-edit-draft" style="padding:5px 12px;font-size:13px" ${reviewPending || rewritePending || deletePending ? 'disabled' : ''}>编辑稿件</button>
-               <button class="btn" id="btn-new-draft" style="padding:5px 12px;font-size:13px" ${reviewPending || rewritePending || deletePending ? 'disabled' : ''} ${draftLocked ? 'title="游客每篇最多 3 稿，登录后可继续写"' : ''}>✍️ 写${cnNum[d.version] || d.version + 1}稿${draftLocked ? ' 🔒' : ''}</button>
+               <button class="btn" id="btn-new-draft" style="padding:5px 12px;font-size:13px" ${reviewPending || rewritePending || deletePending ? 'disabled' : ''} ${draftLocked ? `title="游客每篇最多 ${sessionQuota.draft_limit} 稿，登录后可继续写"` : ''}>✍️ 写${cnNum[d.version] || d.version + 1}稿${draftLocked ? ' 🔒' : ''}</button>
                <button class="btn ${rewritePending ? 'btn-busy' : ''}" id="btn-rewrite" style="padding:5px 12px;font-size:13px" ${rewritePending ? 'disabled title="预计约 1 分钟"' : reviewPending || deletePending ? 'disabled' : ''} ${rewriteLocked ? 'title="全文润色需要登录"' : ''}>${rewritePending ? '<span class="spinner spinner-sm"></span><span>润色中</span><span class="busy-time">约 1 分钟</span>' : `全文润色${rewriteLocked ? ' 🔒' : ''}`}</button>
                <button class="btn" id="btn-del-draft" style="padding:5px 12px;font-size:13px" ${deletePending ? 'disabled' : ''}>${deletePending ? '删除中...' : '删除'}</button>
                <span id="review-paid-hint" class="muted" style="display:none;font-size:12px"></span>`}
@@ -663,7 +693,9 @@ function renderDraftPanel() {
     el.querySelector('#btn-new-draft').addEventListener('click', () => {
       if (isGuest && sessionQuota?.draft_limit !== null && sessionQuota?.draft_limit !== undefined
         && d.version >= sessionQuota.draft_limit) {
-        showLoginPrompt('登录后继续写', `游客每篇最多 ${sessionQuota.draft_limit} 稿（一稿、二稿、三稿）。登录后可继续写四稿、五稿，并保留全部历史。`);
+        const dl = sessionQuota.draft_limit;
+        const unlocked = [cnNum[dl], cnNum[dl + 1]].filter(Boolean).map(c => `${c}稿`).join('、');
+        showLoginPrompt('登录后继续写', `游客每篇最多 ${dl} 稿（${draftSeqLabel(dl, '、')}）。登录后可继续写${unlocked ? `${unlocked}，` : '更多稿，'}并保留全部历史。`);
         return;
       }
       openDraftModal('text', d.text);
@@ -832,7 +864,9 @@ async function runReview(e) {
     lastCharge = {
       reviewId: res.review_id ?? (notPersisted ? -1 : null),
       points: res.points_charged ?? 0,
-      lane: res.lane || (lane === 'deepseek' ? 'paid' : lane),
+      // res.lane 由服务端 laneLabel() 归一为 free/paid/byok；缺字段时直接用请求车道，
+      // 不再枚举具体车道名（CLAUDE.md：本仓不维护车道表）
+      lane: res.lane || lane,
     };
     silkDrop('essays'); // 列表的最新得分/批改时间已变：作废列表快照
     editingDraft = false; // 写路径语义：renderAll 展示新批改结果（编辑态下按钮本就不可达，防御性复位）
@@ -1039,7 +1073,7 @@ function openDraftModal(mode, prefill) {
                <input type="radio" name="ocr-engine" value="baidu" checked> 百度 OCR
              </label>
              <div class="chip-row" style="margin-top:8px">
-               <span class="chip accent">游客每天 3 次</span>
+               <span class="chip accent">游客每天 ${sessionQuota?.ocr_limit ?? 3} 次</span>
                <span class="chip">登录后可用大模型视觉（带书写质量分）</span>
              </div>`
           : `<label style="font-size:13px;display:block;margin-bottom:6px" title="逐字转写 + 书写质量评分，保留原始错误">
@@ -1386,7 +1420,7 @@ function renderPolishResult(container, result, fragment, prefixHtml = '') {
 // ============================================================
 async function runFullRewrite(e) {
   if (isGuest) {
-    showLoginPrompt('全文润色需要登录', '游客可以用 3 次批改看批改报告与修改稿；整篇润色、片段精修、按模式自定义提示词需登录后使用。');
+    showLoginPrompt('全文润色需要登录', `游客可以用 ${sessionQuota?.limit ?? 3} 次批改看批改报告与修改稿；整篇润色、片段精修、按模式自定义提示词需登录后使用。`);
     return;
   }
   const btn = e.currentTarget;
