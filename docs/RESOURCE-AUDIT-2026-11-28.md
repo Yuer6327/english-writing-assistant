@@ -635,3 +635,18 @@ commit `4967632`，轮询 3s×∞ 直至完成）、车道预算 600s（billing 
 | 🟡-7 hold 估算丢 provider/model（byok 恒 1600/图） | 已知取舍注释（方向多估安全，settle 多退少补） |
 | 🟡-8 0014 部署顺序未写进 wrangler.toml | wrangler.toml 注明「迁移先于 deploy」 |
 | 🟡-9 meta.elapsed_ms 口径漂移 | 注释注明含调度延迟，仅观测字段 |
+
+### 8.3 审计循环 R2 复审修复（2026-11-29）
+
+R2 复审结论：R1 修复的其余维度全部核对通过（对账链/兼容层/戳/迁移幂等/依赖图），但揪出
+1 🔴 + 1 🟠 + 2 🟡：
+
+| 发现 | 修复 |
+|---|---|
+| 🔴 seed.ts 第二条 reviews INSERT（review:2）绑定数仍错——R1 只补了 review:1 与 polishes（该行为未改动上下文行而漏网） | 绑定补齐 7/7；**新增静态断言**（seed-content-test 对 seed.ts 全部 INSERT 做「占位符数===绑定数」扫描，含 essayIdSub/draftIdSub 内插递归展开），CI 层拦死此类缺陷 |
+| 🟠-1 「review 落库绝不标 failed」不变量三个残余破口 | ① finalizeJobAfterFailure 的对账 SELECT 失败改为上抛（未知态绝不标 failed；run() catch 留 running 下轮重试、cron 逐 job 容错、GET 500 后前端轮询重试）② markJobReviewId 同款 2 次重试 ③ GET 对「failed 且 review_id 非空」自愈返回 recovered-complete；persist 尾部加 recoverToComplete（failed→complete 单向翻正）|
+| 🟡-1 migrate.js 重放容错会静默跳过首条 ignorable 错误后的语句 | 0009 改单 ALTER（score 回填移至 0013 头部，哨兵替换前）；0014 三语句全 IF NOT EXISTS；0012 注明重放限制与响亮失败兜底 |
+| 🟡-2 GET 懒清扫用陈旧快照判 status | finalizeJobAfterFailure 返回真实终态 {status, resultJson} |
+
+⚪ 备忘（已核不改）：env 断言在 try 外（显式报错设计意图，job 行由清扫收尾）；canceled 无生产者；
+排队守卫 ~24s 超窗 vs billing settle 赢 cron 4.6min，漏计概率可忽略。

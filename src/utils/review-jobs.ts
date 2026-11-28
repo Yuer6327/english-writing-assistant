@@ -46,18 +46,32 @@ export async function createReviewJob(
   return id;
 }
 
-/** 终态化（幂等）：只有 running 行会被更新——persist 步与兜底 catch / cron 清扫并发时先到先得。 */
+/** 终态化（幂等）：只有 running 行会被更新——persist 步与兜底 catch / cron 清扫并发时先到先得。
+ *  返回是否真的发生了终态迁移（false = 行已是终态/不存在）。 */
 export async function finalizeReviewJob(
   env: Env,
   id: string,
   status: 'complete' | 'failed' | 'canceled',
   resultJson?: string,
   errorBody?: Record<string, unknown>,
-): Promise<void> {
-  await env.DB.prepare(
+): Promise<boolean> {
+  const r = await env.DB.prepare(
     `UPDATE review_jobs SET status = ?, result_json = ?, error = ?, finished_at = ?, updated_at = ?
      WHERE id = ? AND status = 'running'`,
   ).bind(status, resultJson ?? null, errorBody ? JSON.stringify(errorBody) : null, Date.now(), Date.now(), id).run();
+  return !!r.meta.changes;
+}
+
+/** 晚到 persist 的自愈（审计 R2 🟠-1 窗口 3）：清扫已把 running 标成 failed、链却仍完成
+ *  并落库了 review（markJobReviewId 不看 status 照常回填）→ finalize 'complete' 会落 0 行。
+ *  此处允许 failed → complete 的单向翻正（仅当 review_id 非空，即 review 确在库）。
+ *  返回是否翻正成功。 */
+export async function recoverToComplete(env: Env, id: string, resultJson: string): Promise<boolean> {
+  const r = await env.DB.prepare(
+    `UPDATE review_jobs SET status = 'complete', result_json = ?, error = NULL, finished_at = ?, updated_at = ?
+     WHERE id = ? AND status = 'failed' AND review_id IS NOT NULL`,
+  ).bind(resultJson, Date.now(), Date.now(), id).run();
+  return !!r.meta.changes;
 }
 
 /** 查任务（可选 owner 校验；job 不存在或非本人一律 404 语义）。 */
@@ -82,19 +96,24 @@ export async function markJobReviewId(env: Env, id: string, reviewId: number): P
 /** 统一的「失败收口」：review 已落库（review_id 非空）时绝不许标 failed——标了用户就会重试，
  *  付费车道裸 INSERT 再次扣费（审计 R1-B 🟠-1）。此时补一个最小 complete 体：
  *  {review_id, persisted:true, recovered:true}——前端 finishReview 只按 review_id reload 详情，
- *  无需 result 字段即可正确渲染。review 未落库才标 failed。供 run() 兜底 catch / cron / GET
- *  懒清扫三处共用（finalize 幂等保证并发先到先得）。 */
-export async function finalizeJobAfterFailure(env: Env, id: string, errorBody: Record<string, unknown>): Promise<void> {
+ *  无需 result 字段即可正确渲染。review 未落库才标 failed。
+ *  审计 R2 🟠-1 窗口 1：对账 SELECT 失败 ≠ 查不到——抛错时上抛（调用方各自的容错策略处理：
+ *  run() catch 静默留 running 下轮重试、cron 逐 job 容错、GET 返回 running），**绝不在未知态
+ *  标 failed**。返回最终状态 {status, resultJson}（供 GET 用真实终态而非陈旧快照，🟡-2）。 */
+export async function finalizeJobAfterFailure(
+  env: Env, id: string, errorBody: Record<string, unknown>,
+): Promise<{ status: 'complete' | 'failed'; resultJson: string | null }> {
   const row = await env.DB.prepare(
     'SELECT review_id FROM review_jobs WHERE id = ?',
-  ).bind(id).first<{ review_id: number | null }>().catch(() => null);
+  ).bind(id).first<{ review_id: number | null }>();
   if (row?.review_id) {
-    const body = { review_id: row.review_id, persisted: true, recovered: true };
-    await finalizeReviewJob(env, id, 'complete', JSON.stringify(body));
+    const resultJson = JSON.stringify({ review_id: row.review_id, persisted: true, recovered: true });
+    await finalizeReviewJob(env, id, 'complete', resultJson);
     console.error(`[review-jobs] job ${id} 的 review 已落库但收尾中断 → 补记 complete（recovered）`);
-    return;
+    return { status: 'complete', resultJson };
   }
   await finalizeReviewJob(env, id, 'failed', undefined, errorBody);
+  return { status: 'failed', resultJson: null };
 }
 
 /** 同用户是否有 platform 批改在飞（polish/OCR 与批改互斥的成本闸，跨 isolate 可靠）。 */
@@ -129,8 +148,14 @@ export async function sweepReviewJobs(env: Env): Promise<{ finalized: number; pr
      WHERE status = 'running' AND started_at < ?`,
   ).bind(Date.now() - REVIEW_JOB_STALE_MS).all<{ id: string; user_id: string; hold_id: string | null; hold_mode: string; review_id: number | null }>();
   for (const j of stale.results) {
-    await finalizeJobAfterFailure(env, j.id,
-      { error: '批改任务超时（后台执行未在预期时间内完成），请重试', code: 'job_stale' });
+    // 逐 job 容错：单个 job 的对账 SELECT 抛错（未知态）只跳过它，下轮重扫（审计 R2 🟠-1 窗口 1）
+    try {
+      await finalizeJobAfterFailure(env, j.id,
+        { error: '批改任务超时（后台执行未在预期时间内完成），请重试', code: 'job_stale' });
+    } catch (err) {
+      console.error(`[review-jobs] job ${j.id} 终态化对账失败（留待下轮）:`, err instanceof Error ? err.message : err);
+      continue;
+    }
     if (j.hold_mode === 'hold' && j.hold_id) {
       await billing.releaseQuietly(env, j.hold_id, j.user_id);
     }

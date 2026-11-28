@@ -68,4 +68,52 @@ for (const [k, want] of Object.entries(FINGERPRINTS)) {
 if (typeof V2_REVIEW_1.score !== 'number' || typeof V2_REVIEW_2.score !== 'number') fail('v2 review 对象缺 score');
 if (!(V2_REVIEW_1.score === 15 && V2_REVIEW_2.score === 19)) fail('v2 分数与生产基线不符（15/19）');
 
+// ── 静态断言：seed.ts 每条 db.prepare 的 SQL 占位符数 === .bind 参数数 ──
+// 背景（审计 R2 🔴-1）：骨架 INSERT 的绑定数曾连续两轮出错（D1 抛 Error → batch 原子回滚
+// → seeded 标记被清 → 新用户种子永远创建失败），check 的 typecheck/test 都拦不住。
+// 这里对 seed.ts 源码做轻量扫描：占位符 = 模板串里的 `?`；绑定数 = .bind(...) 顶层逗号 + 1。
+import { readFileSync, existsSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+{
+  // esbuild 打包后 __dirname 在 .wrangler/test/ 下：向上找 package.json 定位仓库根
+  let here = dirname(fileURLToPath(import.meta.url));
+  while (!existsSync(join(here, 'package.json'))) here = dirname(here);
+  const src = readFileSync(join(here, 'src', 'sample', 'seed.ts'), 'utf8');
+  // 父行定位子查询的内插展开（占位符藏在 essayIdSub/draftIdSub 里，必须递归展开再计数）
+  const essaySubLit = (src.match(/const essayIdSub = '([^']*)';/) ?? [])[1];
+  const draftSubTpl = (src.match(/const draftIdSub = \(v: number\) =>\s*`([^`]*)`;/) ?? [])[1];
+  if (!essaySubLit || !draftSubTpl) fail('seed.ts 的 essayIdSub/draftIdSub 定义未识别（断言自身失效）');
+  const expand = (sql) => sql
+    .replace(/\$\{essayIdSub\}/g, essaySubLit)
+    .replace(/\$\{draftIdSub\((\d+)\)\}/g, (_, v) => draftSubTpl
+      .replace(/\$\{essayIdSub\}/g, essaySubLit)
+      .replace(/\$\{v\}/g, v));
+  // 兼容 `模板串`,\n      ).bind( 的换行/逗号形态
+  const prepareRe = /db\.prepare\(\s*`([^`]*)`\s*,?\s*\)\s*\.\s*bind\s*\(/g;
+  let m;
+  let checked = 0;
+  while ((m = prepareRe.exec(src)) !== null) {
+    const placeholders = (expand(m[1]).match(/\?/g) ?? []).length;
+    // 从 .bind( 起做括号/引号感知扫描，取顶层参数个数
+    let i = m.index + m[0].length;
+    let depth = 1, args = 1, inStr = null;
+    for (; i < src.length && depth > 0; i++) {
+      const c = src[i];
+      if (inStr) {
+        if (c === '\\') { i++; continue; }
+        if (c === inStr) inStr = null;
+        continue;
+      }
+      if (c === "'" || c === '"' || c === '`') { inStr = c; continue; }
+      if (c === '(' || c === '{' || c === '[') depth++;
+      else if (c === ')' || c === '}' || c === ']') { depth--; continue; }
+      if (depth === 1 && c === ',') args++;
+    }
+    checked++;
+    if (placeholders !== args) fail(`seed.ts 第 ${checked} 条 INSERT 占位符 ${placeholders} ≠ 绑定 ${args}（D1 必抛，batch 原子回滚）`);
+  }
+  if (checked !== 6) fail(`seed.ts 应有 6 条骨架 INSERT（1 essay + 2 drafts + 2 reviews + 1 polishes），实扫 ${checked}`);
+}
+
 console.log(process.exitCode ? 'seed-content-test: FAIL' : 'seed-content-test: ALL PASS');

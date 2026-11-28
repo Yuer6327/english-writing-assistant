@@ -3,8 +3,13 @@
 --    7 种字节形态）——全量回填会把 B/C 批次用户的正文静默换成别的世代 = 数据损坏。
 --    本迁移改为【逐字节匹配】：只有内容与对应世代常量完全一致的行才转 content_key + 清空
 --    正文；编辑过或世代不明的行保持真实正文（自然回退，无损）。
--- 前置：0009 已把 reviews.score 从 result JSON 回填完毕（哨兵替换后 json_extract 不再可用）。
--- 本文件由 english-writing-assistant-backups/gen-seed-content.cjs 生成（勿手改）。
+-- 前置：score 列已建（0009）。哨兵替换前必须先完成 score 回填——哨兵化后
+-- json_extract(result,'$.score') 不可用。回填放在本文件头部（审计 R2 🟡-1：
+-- 0009 若半途失败重放，ALTER 被容错跳过，回填随本文件重跑，WHERE 守卫幂等）。
+-- 本文件由 english-writing-assistant-backups/gen-seed-content.cjs 生成（勿手改；
+-- 头部的 score 回填段为手工加固，重跑生成器时保留）。
+UPDATE reviews SET score = json_extract(result, '$.score')
+ WHERE score IS NULL AND json_valid(result);
 
 -- ── drafts（4 个世代形态）──
 UPDATE drafts SET content_key='seed:v1:draft:1', text = ''

@@ -715,9 +715,12 @@ api.get('/review-jobs/:id', userMiddleware, async (c) => {
   let status = job.status;
   let error = job.error;
   if (status === 'running' && Date.now() - job.started_at > REVIEW_JOB_STALE_MS) {
-    // review 已落库（review_id 非空）→ 补记 complete 绝不标 failed（审计 R1-B 🟠-1）
+    // review 已落库（review_id 非空）→ 补记 complete 绝不标 failed（审计 R1-B 🟠-1）。
+    // finalizeJobAfterFailure 返回真实终态（🟡-2：不用本函数执行前的陈旧快照判定）；
+    // 对账 SELECT 抛错时上抛 → 本 GET 500 → 前端轮询重试（未知态绝不落 failed）。
     const staleBody = { error: '批改任务超时（后台执行未在预期时间内完成），请重试', code: 'job_stale' };
-    await finalizeJobAfterFailure(c.env, job.id, staleBody);
+    const fin = await finalizeJobAfterFailure(c.env, job.id, staleBody);
+    status = fin.status;
     if (job.hold_mode === 'hold' && job.hold_id) await billing.releaseQuietly(c.env, job.hold_id, job.user_id);
     if (!job.review_id) {
       try {
@@ -726,13 +729,21 @@ api.get('/review-jobs/:id', userMiddleware, async (c) => {
         await (inst as unknown as { cancel: () => Promise<void> }).cancel();
       } catch { /* 已结束 */ }
     }
-    status = job.review_id ? 'complete' : 'failed';
-    error = job.review_id ? null : JSON.stringify(staleBody);
+    if (status === 'complete') return c.json({
+      status, started_at: job.started_at, elapsed_ms: Date.now() - job.started_at,
+      essay_id: job.essay_id, draft_id: job.draft_id,
+      body: fin.resultJson ? parseJsonField<Record<string, unknown>>(fin.resultJson, {}, `job:${job.id}`) : undefined,
+    });
+    error = JSON.stringify(staleBody);
   }
-  // recovered-complete 场景（review 已落库但 persist 收尾中断）：job 行 result_json 可能仍空
-  // ——合成最小 body（前端 finishReview 只按 review_id reload 详情即可正确渲染）
-  const resultJson = job.result_json
-    ?? (job.review_id ? JSON.stringify({ review_id: job.review_id, persisted: true, recovered: true }) : null);
+  // 自愈对账（审计 R2 🟠-1 窗口 3）：清扫已误标 failed、链却晚到完成并回填了 review_id——
+  // 返回 recovered-complete 体而非 failed（前端不再抛错重试 = 不再双烧；行由 recoverToComplete
+  // 或下一次对账翻正）
+  const failedWithReview = status === 'failed' && !!job.review_id;
+  const resultJson = failedWithReview
+    ? JSON.stringify({ review_id: job.review_id, persisted: true, recovered: true })
+    : job.result_json;
+  if (failedWithReview) status = 'complete';
   return c.json({
     status,
     started_at: job.started_at,
@@ -740,7 +751,7 @@ api.get('/review-jobs/:id', userMiddleware, async (c) => {
     essay_id: job.essay_id,
     draft_id: job.draft_id,
     body: resultJson ? parseJsonField<Record<string, unknown>>(resultJson, {}, `job:${job.id}`) : undefined,
-    error: error ? parseJsonField<Record<string, unknown>>(error, {}, `job-err:${job.id}`) : undefined,
+    error: !failedWithReview && error ? parseJsonField<Record<string, unknown>>(error, {}, `job-err:${job.id}`) : undefined,
   });
 });
 // ============================================================

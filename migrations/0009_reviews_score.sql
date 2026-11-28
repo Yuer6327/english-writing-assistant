@@ -3,8 +3,7 @@
 -- 非法 JSON 抛错而非返回 NULL——实测 x'5e' 即报 malformed JSON [7500]），而作文列表的
 -- latest_score 相关子查询会对该用户全部 review 求值，任何一行 result 非法 = 整个列表 500。
 -- ALTER TABLE ADD COLUMN 在 SQLite 是 O(1) 元数据操作，不重写表。
+-- ⚠️ 本文件刻意只有一条 ALTER（审计 R2 🟡-1）：migrate.js 的重放容错会把首条 ignorable
+--    错误后的语句静默跳过——score 的 json_extract 回填放在 0013 头部（哨兵替换之前），
+--    0009 半途失败的重放（ALTER 报 duplicate column 被容错）不会丢掉回填步骤。
 ALTER TABLE reviews ADD COLUMN score INTEGER;
--- 回填（工单 §8.5 已实测：全部 35 行 result 都有 $.score，不会丢分数）。
--- 必须先于 0013 的哨兵替换执行（文件名序保证）。
-UPDATE reviews SET score = json_extract(result, '$.score')
- WHERE score IS NULL AND json_valid(result);

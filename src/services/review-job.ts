@@ -41,7 +41,7 @@ import { scanTopicImages, type ImageTextScan } from '../utils/image-text';
 import { quotaState, successStmtIfInserted, beijingDay } from '../utils/quota';
 import { estimateImageTokens, estimateTextTokens } from '../utils/limits';
 import { resolveSeedContent } from '../sample/seed-content';
-import { finalizeReviewJob, markJobReviewId } from '../utils/review-jobs';
+import { finalizeReviewJob, recoverToComplete, markJobReviewId } from '../utils/review-jobs';
 
 /** POST 提交给工作流的参数（≤1MiB 限制内，实际 ~1KB；正文一律由工作流自读 D1） */
 export interface ReviewJobParams {
@@ -922,11 +922,17 @@ export async function persistReview(
   // 对账锚点（审计 R1-B 🟠-1）：review 落库成功的第一时间回填 review_id——此后任何
   // 意外（quotaState/finalize 抛错、引擎中断、清扫误杀）都会被 finalizeJobAfterFailure
   // 识别为「已落库」→ 补记 complete 而不是 failed（标 failed 会诱导用户重试 = 付费双烧）。
+  // 带 2 次重试（审计 R2 🟠-1 窗口 2：与 finalize complete 的重试对称，单次持续 D1 抖动
+  // 不应同时吃掉 mark + 两次 finalize）。
   if (insert?.meta?.changes === 1 && insert?.meta?.last_row_id) {
-    try {
-      await markJobReviewId(env, p.jobId, insert.meta.last_row_id as number);
-    } catch (err) {
-      console.error('[review] review_id 回填失败（对账走兜底路径）:', err instanceof Error ? err.message : err);
+    for (let i = 0; i < 2; i++) {
+      try {
+        await markJobReviewId(env, p.jobId, insert.meta.last_row_id as number);
+        break;
+      } catch (err) {
+        console.error(`[review] review_id 回填失败（第 ${i + 1}/2 次）:`, err instanceof Error ? err.message : err);
+        await new Promise(r => setTimeout(r, 300));
+      }
     }
   }
 
@@ -976,6 +982,13 @@ export async function persistReview(
       await new Promise(r => setTimeout(r, 300));
     }
   }
-  // 两次都失败：review_id 已回填 → run() 兜底/清扫会走 recovered-complete，不会误标 failed
+  // 两次抛错都失败：若行已被清扫误标 failed 而本链晚到完成（审计 R2 🟠-1 窗口 3），
+  // 尝试单向翻正 failed→complete（仅 review_id 非空时可行）；review_id 回填也失败过的话
+  // 行留 running → 20min 清扫 → 对账后 recovered-complete。两条兜底都不会误标 failed。
+  try {
+    await recoverToComplete(env, p.jobId, JSON.stringify(body));
+  } catch (err) {
+    console.error('[review] recovered-complete 翻正失败（行由清扫对账收口）:', err instanceof Error ? err.message : err);
+  }
   return { status: 200, body };
 }

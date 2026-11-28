@@ -47,7 +47,7 @@ export async function seedSampleEssay(db: D1Database, userId: string): Promise<v
       db.prepare(
         `INSERT INTO reviews (draft_id, essay_id, user_id, result, score, model, reviewed_text, content_key)
          VALUES (${draftIdSub(2)}, ${essayIdSub}, ?, ?, ?, '示例数据（注册预置）', NULL, 'seed:v2:review:2')`,
-      ).bind(userId, title, userId, seedReviewRef('seed:v2:review:2'), V2_REVIEW_2.score),
+      ).bind(userId, title, userId, title, userId, seedReviewRef('seed:v2:review:2'), V2_REVIEW_2.score),
       // 精修骨架：polishes.result 只写不读（工单 E5.3），存摘要；fragment 一并置空。
       // 绑定序：essayIdSub(userId,title) → draftIdSub(2) 内的 essayIdSub(userId,title) →
       // user_id → result，共 6 个（审计 R1 🔴：曾漏内层一对）
