@@ -8,8 +8,8 @@
 // ============================================================
 
 import { toast } from './api.js?v=20261128b';
-import { buildPdfBlob } from './pdf-report.js?v=20261127a';
-import { buildDocxBlob } from './word-report.js?v=20261127a';
+import { buildPdfBlob } from './pdf-report.js?v=20261128b';
+import { buildDocxBlob } from './word-report.js?v=20261128b';
 
 // ============================================================
 // 模态框

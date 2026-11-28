@@ -30,7 +30,10 @@ export function releaseSlot(userId: string, token: string | null): void {
 }
 
 /** 只查不占：批改（P2 起锁在 D1 任务行）提交时尽力互查本 isolate 内的 polish/OCR 在飞锁。
- *  跨 isolate 不可见是已知近似——批改与润色的可靠互斥由润色侧的 hasRunningReviewJob 保证。 */
+ *  已知不对称（审计 R1-B 🟡-2）：polish/OCR → 批改方向由润色/OCR 侧 hasRunningReviewJob
+ *  可靠互斥（D1）；反向（润色/OCR 运行中提交批改）只有本函数的同 isolate 尽力互查，
+ *  跨 isolate 存在双烧窗口（与旧全 Map 时代同级、非回归）。闭合需 polish/OCR 也落 D1
+ *  运行行——低频短任务，暂不做。 */
 export function peekInflight(userId: string): boolean {
   const v = inflight.get(userId);
   return !!v && Date.now() - v.ts < LOCK_TTL_MS;

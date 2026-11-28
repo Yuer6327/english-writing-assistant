@@ -41,7 +41,7 @@ import { scanTopicImages, type ImageTextScan } from '../utils/image-text';
 import { quotaState, successStmtIfInserted, beijingDay } from '../utils/quota';
 import { estimateImageTokens, estimateTextTokens } from '../utils/limits';
 import { resolveSeedContent } from '../sample/seed-content';
-import { finalizeReviewJob } from '../utils/review-jobs';
+import { finalizeReviewJob, markJobReviewId } from '../utils/review-jobs';
 
 /** POST 提交给工作流的参数（≤1MiB 限制内，实际 ~1KB；正文一律由工作流自读 D1） */
 export interface ReviewJobParams {
@@ -134,6 +134,15 @@ function parseJsonField<T>(v: unknown, fallback: T, context = ''): T {
 
 // ── step 1：prepare（纯读 + 配置解析；可安全重试）──
 export async function prepareReview(env: Env, p: ReviewJobParams): Promise<ReviewPrep> {
+  // 排队超时守卫（审计 R1-B 🟠-2）：hold 于 POST 时刻创建（HOLD_TTL 15min 起），链最坏
+  // ~12.4min，全部裕度论证假设「零排队」。调度延迟若吃掉裕度：付费用量 settle 出
+  // HOLD_TTL 漏计（billing 迟到按 0 收）+ 20min 清扫误杀。超 3 分钟直接失败退款重试
+  // （此处尚未发起任何上游调用，release 由 persist/兜底路径统一处理）。
+  const queuedMs = Date.now() - p.startedAt;
+  if (queuedMs > 3 * 60_000) {
+    console.error(`[review-job] 实例排队 ${Math.round(queuedMs / 1000)}s 后才开始执行，放弃（防 HOLD_TTL 漏计与清扫误杀）`);
+    return { fail: { status: 502, body: { error: '批改任务排队超时，请重试', code: 'job_dequeue_timeout' } } };
+  }
   const draft = await env.DB.prepare(
     'SELECT id, essay_id, version, text, content_key FROM drafts WHERE id = ? AND user_id = ?',
   ).bind(p.draftId, p.userId).first<{ id: number; essay_id: number; version: number; text: string | null; content_key: string | null }>();
@@ -803,6 +812,7 @@ export async function persistReview(
   const model = cfg.entry?.displayName ?? (cfg.provider === 'agnes' ? `${cfg.model}（免费通道）` : cfg.model);
 
   const meta = JSON.stringify({
+    // 锚点=POST 时刻（语义与迁移前一致）；P2 起额外包含工作流调度延迟（正常秒级），仅观测字段
     elapsed_ms: Date.now() - startedAt,
     attempts: chain.attemptsUsed,
     prompt_tokens: chain.lastUsage?.prompt_tokens ?? null,
@@ -909,6 +919,17 @@ export async function persistReview(
     console.error('[review] 结果落库失败，本次结果未持久化、未计次:', err instanceof Error ? err.message : err);
   }
 
+  // 对账锚点（审计 R1-B 🟠-1）：review 落库成功的第一时间回填 review_id——此后任何
+  // 意外（quotaState/finalize 抛错、引擎中断、清扫误杀）都会被 finalizeJobAfterFailure
+  // 识别为「已落库」→ 补记 complete 而不是 failed（标 failed 会诱导用户重试 = 付费双烧）。
+  if (insert?.meta?.changes === 1 && insert?.meta?.last_row_id) {
+    try {
+      await markJobReviewId(env, p.jobId, insert.meta.last_row_id as number);
+    } catch (err) {
+      console.error('[review] review_id 回填失败（对账走兜底路径）:', err instanceof Error ? err.message : err);
+    }
+  }
+
   try {
     await env.DB.prepare("UPDATE essays SET updated_at = datetime('now') WHERE id = ?").bind(essayId).run();
   } catch (err) {
@@ -924,6 +945,15 @@ export async function persistReview(
     }
     : undefined;
 
+  // quotaState 失败不阻断交付（展示性数据；审计 R1-B 🟠-1：它曾在 INSERT 后抛错导致
+  // 「review 已落库但 job=failed」错标）
+  let quota;
+  try {
+    quota = await quotaState(env, userId, p.isGuest);
+  } catch (err) {
+    console.error('[review] quotaState 读取失败（不阻断交付）:', err instanceof Error ? err.message : err);
+  }
+
   const body: Record<string, unknown> = {
     review_id: insert?.meta?.last_row_id ?? null,
     persisted: insert?.meta?.changes === 1,
@@ -934,8 +964,18 @@ export async function persistReview(
     points_charged: charged,          // 微积分（前端 ÷10000 展示为 credit）
     balance,                          // settle 回传的结算后余额（微积分；前端直刷余额胶囊免重拉 me）
     lane: laneLabel(p.lane, cfg.entry), // free / paid / byok
-    quota: await quotaState(env, userId, p.isGuest),
+    quota,
   };
-  await finalizeReviewJob(env, p.jobId, 'complete', JSON.stringify(body));
+  // finalize complete 带 D1 抖动重试（2 次）：INSERT 已成功后这里是「必须成功」的关键收尾
+  for (let i = 0; i < 2; i++) {
+    try {
+      await finalizeReviewJob(env, p.jobId, 'complete', JSON.stringify(body));
+      return { status: 200, body };
+    } catch (err) {
+      console.error(`[review] job 终态化失败（第 ${i + 1}/2 次）:`, err instanceof Error ? err.message : err);
+      await new Promise(r => setTimeout(r, 300));
+    }
+  }
+  // 两次都失败：review_id 已回填 → run() 兜底/清扫会走 recovered-complete，不会误标 failed
   return { status: 200, body };
 }

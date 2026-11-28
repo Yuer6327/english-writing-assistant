@@ -23,6 +23,7 @@ export interface ReviewJobRow {
   finished_at: number | null;
   result_json: string | null;
   error: string | null;
+  review_id: number | null;
 }
 
 /** running 任务的超时兜底线：批改链最坏 ~13min（辅助 cap ~145s + 主调用 budgetMs 600s）+ 步开销，
@@ -63,12 +64,37 @@ export async function finalizeReviewJob(
 export async function getReviewJob(env: Env, id: string, userId?: string): Promise<ReviewJobRow | null> {
   const row = await env.DB.prepare(
     `SELECT id, user_id, essay_id, draft_id, mode, lane, status, hold_id, hold_mode,
-            started_at, finished_at, result_json, error
+            started_at, finished_at, result_json, error, review_id
      FROM review_jobs WHERE id = ?`,
   ).bind(id).first<ReviewJobRow>();
   if (!row) return null;
   if (userId && row.user_id !== userId) return null;
   return row;
+}
+
+/** persist 步在 review INSERT 成功后立即回填 review_id（对账依据；best-effort，D1 抖动
+ *  时 run() catch / 清扫会看到 NULL 走 failed 路径——窗口极窄且随后的重试 finalize 兜底）。 */
+export async function markJobReviewId(env: Env, id: string, reviewId: number): Promise<void> {
+  await env.DB.prepare('UPDATE review_jobs SET review_id = ?, updated_at = ? WHERE id = ?')
+    .bind(reviewId, Date.now(), id).run();
+}
+
+/** 统一的「失败收口」：review 已落库（review_id 非空）时绝不许标 failed——标了用户就会重试，
+ *  付费车道裸 INSERT 再次扣费（审计 R1-B 🟠-1）。此时补一个最小 complete 体：
+ *  {review_id, persisted:true, recovered:true}——前端 finishReview 只按 review_id reload 详情，
+ *  无需 result 字段即可正确渲染。review 未落库才标 failed。供 run() 兜底 catch / cron / GET
+ *  懒清扫三处共用（finalize 幂等保证并发先到先得）。 */
+export async function finalizeJobAfterFailure(env: Env, id: string, errorBody: Record<string, unknown>): Promise<void> {
+  const row = await env.DB.prepare(
+    'SELECT review_id FROM review_jobs WHERE id = ?',
+  ).bind(id).first<{ review_id: number | null }>().catch(() => null);
+  if (row?.review_id) {
+    const body = { review_id: row.review_id, persisted: true, recovered: true };
+    await finalizeReviewJob(env, id, 'complete', JSON.stringify(body));
+    console.error(`[review-jobs] job ${id} 的 review 已落库但收尾中断 → 补记 complete（recovered）`);
+    return;
+  }
+  await finalizeReviewJob(env, id, 'failed', undefined, errorBody);
 }
 
 /** 同用户是否有 platform 批改在飞（polish/OCR 与批改互斥的成本闸，跨 isolate 可靠）。 */
@@ -94,24 +120,28 @@ export async function deleteReviewJob(env: Env, id: string): Promise<void> {
 
 /** cron / GET 懒清扫：超时 running 行终态化 + 释放预扣 + 尽力取消实例；超保留期行修剪。
  *  运行中实例的取消是尽力而为（引擎不保证中断在途 fetch——#30659；上游调用自带 deadline，
- *  白烧有上界）。返回处理数量供日志观测。 */
+ *  白烧有上界）。review 已落库的行走 finalizeJobAfterFailure 补记 complete（绝不标 failed，
+ *  审计 R1-B 🟠-1）。返回处理数量供日志观测。 */
 export async function sweepReviewJobs(env: Env): Promise<{ finalized: number; pruned: number }> {
   let finalized = 0;
   const stale = await env.DB.prepare(
-    `SELECT id, user_id, hold_id, hold_mode FROM review_jobs
+    `SELECT id, user_id, hold_id, hold_mode, review_id FROM review_jobs
      WHERE status = 'running' AND started_at < ?`,
-  ).bind(Date.now() - REVIEW_JOB_STALE_MS).all<{ id: string; user_id: string; hold_id: string | null; hold_mode: string }>();
+  ).bind(Date.now() - REVIEW_JOB_STALE_MS).all<{ id: string; user_id: string; hold_id: string | null; hold_mode: string; review_id: number | null }>();
   for (const j of stale.results) {
-    await finalizeReviewJob(env, j.id, 'failed', undefined,
+    await finalizeJobAfterFailure(env, j.id,
       { error: '批改任务超时（后台执行未在预期时间内完成），请重试', code: 'job_stale' });
     if (j.hold_mode === 'hold' && j.hold_id) {
       await billing.releaseQuietly(env, j.hold_id, j.user_id);
     }
-    try {
-      const inst = await env.REVIEW_WORKFLOW.get(j.id);
-      // cancel() 在现行运行时存在；安装版 workers-types 的 WorkflowInstance 类型滞后 → 结构化断言
-      await (inst as unknown as { cancel: () => Promise<void> }).cancel();
-    } catch { /* 实例不存在/已结束——目标状态已达成 */ }
+    // review 已落库的实例不取消（让它把 persist 收尾做完；超时护栏由 deadline 保证）
+    if (!j.review_id) {
+      try {
+        const inst = await env.REVIEW_WORKFLOW.get(j.id);
+        // cancel() 在现行运行时存在；安装版 workers-types 的 WorkflowInstance 类型滞后 → 结构化断言
+        await (inst as unknown as { cancel: () => Promise<void> }).cancel();
+      } catch { /* 实例不存在/已结束——目标状态已达成 */ }
+    }
     finalized++;
   }
   const pruned = await env.DB.prepare(

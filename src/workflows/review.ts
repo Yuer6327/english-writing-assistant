@@ -8,16 +8,16 @@
 import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from 'cloudflare:workers';
 import type { Env } from '../types';
 import { prepareReview, runReviewChain, persistReview, type ReviewJobParams, type ReviewPrep, type ReviewChainState } from '../services/review-job';
-import { finalizeReviewJob } from '../utils/review-jobs';
+import { finalizeJobAfterFailure } from '../utils/review-jobs';
 import * as billing from '../utils/billing';
 import { friendlyAIError } from '../utils/ai';
 
 /** 批改工作流：三步编排 prepare → ai-chain → persist（论证见 services/review-job.ts 头注）。
  *  instance id = review_jobs.id（UUID）；job 行是前端可见的权威状态，本实例 output 仅作观测。
- *  ⚠️ 类型注记：安装版 workers-types 的 run(event, step) 是 GA 前旧签名；现行运行时是
- *  run(event, env, ctx)（官方 get-started）。为同时满足类型与运行时：env 走基类保证的
- *  this.env（构造函数注入，与参数序无关）；step 用可选第三参 + 兜底解析（旧运行时则落在
- *  第二参）。 */
+ *  ⚠️ 类型注记（审计 R1-B 🟡-6 修正）：安装版 workers-types 的 WorkflowEntrypoint.run 声明
+ *  为 (event, step)，env 恒由基类构造注入（this.env）——本实现因此不依赖第二参的语义：
+ *  env 只取 this.env，step 的解析对两种参数序（现行 GA 与旧签名）都成立。入口做 env 形状
+ *  断言，未来运行时再变会显式报错而非静默错绑。 */
 export class ReviewWorkflow extends WorkflowEntrypoint<Env, ReviewJobParams> {
   async run(
     event: WorkflowEvent<ReviewJobParams>,
@@ -25,7 +25,11 @@ export class ReviewWorkflow extends WorkflowEntrypoint<Env, ReviewJobParams> {
     runtimeCtx?: { step: WorkflowStep },
   ) {
     const env: Env = this.env ?? (runtimeEnvOrStep as Env);
-    // 现行 GA 运行时：ctx.step；防御性兜底旧签名（第二参即 step）
+    // env 形状断言：绑定异常（运行时变更/错绑）在此显式报错，而不是让所有 job 静默 failed
+    if (!env || typeof (env as unknown as { DB?: { prepare?: unknown } }).DB?.prepare !== 'function') {
+      throw new Error('[review-job] 工作流 env 注入异常（DB 绑定缺失）');
+    }
+    // step 解析：现行 GA（如传第三参）用 ctx.step；旧签名序下第二参即 step
     const step: WorkflowStep = runtimeCtx?.step ?? (runtimeEnvOrStep as WorkflowStep);
     const p = event.payload;
     try {
@@ -37,8 +41,9 @@ export class ReviewWorkflow extends WorkflowEntrypoint<Env, ReviewJobParams> {
         timeout: '1 minute',
       }, (): Promise<any> => prepareReview(env, p));
       if (prep.fail) {
-        // 提交与执行之间的竞态（稿件被删 / 配置失效）：释放预扣 + job 终态 failed
-        await finalizeReviewJob(env, p.jobId, 'failed', undefined, prep.fail.body);
+        // 提交与执行之间的竞态（稿件被删 / 配置失效 / 排队超时）：释放预扣 + job 终态 failed
+        //（此时尚无任何上游调用与落库，review_id 必为空 → 助手按 failed 收口）
+        await finalizeJobAfterFailure(env, p.jobId, prep.fail.body);
         await billing.releaseQuietly(env, p.holdInfo.holdId, p.userId);
         return prep.fail;
       }
@@ -58,9 +63,11 @@ export class ReviewWorkflow extends WorkflowEntrypoint<Env, ReviewJobParams> {
       return resp;
     } catch (err) {
       // 兜底：任何步骤意外失败（含引擎中断）都保证 job 行终态化 + 释放预扣。
-      // finalize 幂等（只更新 running 行）；releaseQuietly 对已结算/不存在 hold 是 no-op。
+      // finalizeJobAfterFailure：review 已落库（review_id 回填过）→ 补记 complete 而非 failed
+      //（标 failed 会诱导重试 = 付费双烧，审计 R1-B 🟠-1）；finalize 幂等（只更新 running 行）；
+      // releaseQuietly 对已结算/不存在 hold 是 no-op。
       console.error('[review-job] 工作流意外失败:', err instanceof Error ? err.message : err);
-      await finalizeReviewJob(env, p.jobId, 'failed', undefined, { error: friendlyAIError(err) }).catch(() => {});
+      await finalizeJobAfterFailure(env, p.jobId, { error: friendlyAIError(err) }).catch(() => {});
       await billing.releaseQuietly(env, p.holdInfo.holdId, p.userId).catch(() => {});
       // 上抛让 instance 置为 errored（平台侧可排查）；job 行是前端可见的权威状态
       throw err;

@@ -615,3 +615,23 @@ commit `4967632`，轮询 3s×∞ 直至完成）、车道预算 600s（billing 
 | 🟠 swup.js/auth.js 内容变更（api.js import 戳）但其页面装载戳漏 bump | 全站 swup/auth 戳 → 20261128b（6 个 HTML） |
 | 🟡 前端拍照建稿仍上传 ocr_images 死载荷（每张 ~0.3-0.9MB） | createDraft 不再发送 + ocrImages 死变量清理 |
 | 🟡 0011 polishes 摘要化漏全文润色行（无 $.versions） | 补 `$.paragraph_changes` OR 分支 |
+
+### 8.2 审计循环 R1（P1/P2 迁移对账）修复（2026-11-29）
+
+审计结论：迁移核心语义保真（错误码/横幅口径/meta/盲评采样链/计费口径逐项对账成立，ai-chain
+仅 4 处全有注释背书的有意差异）。修复审计揪出的三个异常时序问题与外围健壮性项：
+
+| 发现 | 修复 |
+|---|---|
+| 🟠-1 「review 已落库但 job=failed」错标（quotaState/finalize 在 INSERT 后抛错、清扫误杀、persist 超时三条路径）→ 用户重试 = 付费双烧 | 0014 加 `review_id` 对账列；INSERT 成功立即回填；quotaState 非阻断化；finalize complete 带 2 次重试；run() 兜底/cron/GET 懒清扫统一走 `finalizeJobAfterFailure`（review_id 非空 → 补记 recovered-complete，绝不标 failed）；清扫不再取消已落库实例 |
+| 🟠-2 裕度论证漏掉 Workflow 调度延迟（hold 从 POST 起算） | prepare 步加排队守卫：`startedAt` 超 3 分钟 → 502 失败退款（尚未烧任何上游调用）；注释写明零排队前提 |
+| 🟠-3 前端轮询无界（持久 5xx / job_id 缺失 → 永挂） | pollReviewJob 22min 总时长封顶 + submit 响应 job_id 存在性防御 |
+| 🟡-1 createReviewJob 非 UNIQUE 错误不释放 hold | throw 前 releaseQuietly |
+| 🟡-2 批改↔润色互斥不对称、注释 overclaim | 注释改为如实描述（单方向可靠，反向同 isolate 尽力）——闭合需 polish 落 D1 行，暂不做（低频短任务） |
+| 🟡-3 429 订阅路径结果可能注入错稿 | pollReviewJob 返回 {body, draftId, essayId}，按 job 归属落地 |
+| 🟡-4 resumePendingReview 对失败任务无收敛（10min 空转 + marker 永存） | marker 记 job_id；每 30s 查一次任务终态即清 marker 收口 |
+| 🟡-5 又 5 个文件内容变、自身戳漏 bump（export/word-report/pdf-report/admin/settings） | 全部 bump，grep 校验零残留 |
+| 🟡-6 Workflow run() 签名注释与文档相反 + 无形状断言 | 注释改中性（两种参数序均兼容）+ 入口 env.DB 形状断言（异常显式报错而非静默错绑） |
+| 🟡-7 hold 估算丢 provider/model（byok 恒 1600/图） | 已知取舍注释（方向多估安全，settle 多退少补） |
+| 🟡-8 0014 部署顺序未写进 wrangler.toml | wrangler.toml 注明「迁移先于 deploy」 |
+| 🟡-9 meta.elapsed_ms 口径漂移 | 注释注明含调度延迟，仅观测字段 |

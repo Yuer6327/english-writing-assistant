@@ -79,6 +79,8 @@ service = "yuer-billing"
 
 # ── 批改工作流（P2 迁移 2026-11-28）：批改 AI 链路在 Workflow 内异步执行，
 #    客户端断开不影响执行（「可离开，结果会自动保存」）；job 状态在 D1 review_jobs 表 ──
+# ⚠️ 部署顺序（审计 R1-B 🟡-8）：迁移 0014（npm run db:migrate:remote）必须先于本次
+#    deploy——review_jobs 表不存在时 POST 批改会 500，且付费 hold 已先扣（冻结至 TTL）。
 [[workflows]]
 binding = "REVIEW_WORKFLOW"
 name = "review-workflow"

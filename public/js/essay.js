@@ -8,7 +8,7 @@ import {
   api, toast, getSession, loginHref, escapeHtml, renderBold, formatBeijingTime, countWords,
   compressImageFile, gradeFor, refreshBalancePill,
 } from './api.js?v=20261128b';
-import { openExportModal } from './export.js?v=20261127a';
+import { openExportModal } from './export.js?v=20261128b';
 import { silkScope, silkGet, silkPut, silkDrop, fpData, stampHtml, bindStamp } from './silk.js?v=20261121a';
 
 let generation = 0;
@@ -325,6 +325,17 @@ async function resumePendingReview(essayId, gen) {
       for (let i = 0; i < 200; i++) {
         await sleep(3000);
         if (gen !== generation) return;
+        // 任务终态收敛（审计 R1-B 🟡-4）：失败/被清扫的批改永远等不到新 review 行——
+        // 每 10 轮（30s）查一次任务状态，终态即清 marker 收口，不空转满 10 分钟
+        if (marker.job_id && i % 10 === 9) {
+          try {
+            const j = await api.getReviewJob(marker.job_id);
+            if (j.status === 'failed' || j.status === 'canceled') {
+              localStorage.removeItem(key);
+              break;
+            }
+          } catch { /* 查询失败不阻断恢复流程 */ }
+        }
         const data = await api.getEssay(essayId);
         if (gen !== generation) return;
         const latest = (data.drafts.find(x => x.id === draftId)?.reviews || []).at(-1);
@@ -851,12 +862,13 @@ async function runReview(e) {
       if (submit.status === 429 && res.code === 'concurrent_limit' && res.active_job_id) {
         const waited = res.active_started_at ? Math.round((Date.now() - res.active_started_at) / 1000) : 0;
         toast(`已有批改任务进行中（已 ${waited}s），完成后自动展示`, 'info');
-        const res2 = await pollReviewJob(res.active_job_id, gen, (ms) => {
+        const r2 = await pollReviewJob(res.active_job_id, gen, (ms) => {
           const t = btn.querySelector('.busy-time');
           if (t) t.textContent = Math.round(ms / 1000) + 's · 等待此前的批改完成';
         });
         if (gen !== generation) return;
-        await finishReview(res2, gen, d.id, essayId, lane, { doneToast: '此前发起的批改已完成' });
+        // 该 job 可能属于另一稿/另一篇：按 job 自己的归属落地（审计 R1-B 🟡-3）
+        await finishReview(r2.body, gen, r2.draftId ?? d.id, r2.essayId ?? essayId, lane, { doneToast: '此前发起的批改已完成' });
         return;
       }
       const err = new Error(res.error || '批改失败，请稍后重试');
@@ -864,12 +876,20 @@ async function runReview(e) {
       err.rate_limited = res.rate_limited;
       throw err;
     }
-    const res = await pollReviewJob(submit.body.job_id, gen, (ms) => {
+    if (!submit.body?.job_id) {
+      // 响应体解析失败/形状异常（api.js 对坏 JSON 回落 {}）：绝不进轮询（审计 R1-B 🟠-3）
+      throw new Error(submit.body?.error || '批改任务启动失败，请稍后重试');
+    }
+    // marker 记下 job_id：刷新恢复（resumePendingReview）可查任务终态，失败任务不再空转等满 10 分钟
+    localStorage.setItem(markerKey, JSON.stringify({
+      started_at: Date.now(), previous_review_id: latestReview(d)?.id ?? null, essayId, job_id: submit.body.job_id,
+    }));
+    const r = await pollReviewJob(submit.body.job_id, gen, (ms) => {
       const t = btn.querySelector('.busy-time');
       if (t) t.textContent = Math.round(ms / 1000) + 's · 可离开，结果会自动保存';
     });
     if (gen !== generation) return;
-    await finishReview(res, gen, d.id, essayId, lane, {});
+    await finishReview(r.body, gen, d.id, essayId, lane, {});
   } catch (err) {
     if (gen !== generation) return;
     if (!handleBillingError(err))     toast(err.message, 'error');
@@ -883,20 +903,29 @@ async function runReview(e) {
   }
 }
 
-/** 轮询批改任务直到 complete/failed（P2）。complete → 返回最终响应体（与旧 200 envelope.body
- *  同形状）；failed → 抛出带 code 的错误（与旧非 2xx envelope 同语义）。网络抖动跳过该轮继续。
+/** 轮询批改任务直到 complete/failed（P2）。返回 {body, draftId, essayId}（body 与旧 200
+ *  envelope.body 同形状；draft/essay 归属供 429 订阅路径落到正确稿上）。failed → 抛出带
+ *  code 的错误（与旧非 2xx envelope 同语义）。网络抖动跳过该轮继续；总时长封顶 22min
+ *  （服务端懒清扫 20min + cron 余量——持久 5xx 时不再无限轮询，审计 R1-B 🟠-3）。
  *  gen 变化（切页）时抛错，由调用方的 gen 守卫静默退出。 */
 async function pollReviewJob(jobId, gen, onElapsed) {
+  const startedAt = Date.now();
+  const POLL_CAP_MS = 22 * 60 * 1000;
   for (;;) {
     await sleep(3000);
     if (gen !== generation) throw new Error('页面已切换');
+    if (Date.now() - startedAt > POLL_CAP_MS) {
+      const err = new Error('批改等待超时，请稍后刷新页面查看结果（后台可能仍在执行）');
+      err.code = 'poll_timeout';
+      throw err;
+    }
     let data;
     try {
       data = await api.getReviewJob(jobId);
-    } catch { continue; }   // 网络抖动：跳过本轮继续轮询
+    } catch { continue; }   // 网络抖动：跳过本轮继续轮询（有上方时长封顶兜底）
     if (gen !== generation) throw new Error('页面已切换');
     if (onElapsed) { try { onElapsed(data.elapsed_ms ?? 0); } catch { /* 回调异常不阻断轮询 */ } }
-    if (data.status === 'complete') return data.body ?? {};
+    if (data.status === 'complete') return { body: data.body ?? {}, draftId: data.draft_id, essayId: data.essay_id };
     if (data.status === 'failed') {
       const e = data.error || {};
       const err = new Error(e.error || '批改失败，请稍后重试');

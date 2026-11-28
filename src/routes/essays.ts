@@ -32,9 +32,10 @@ import { seedSampleEssay } from '../sample/seed';
 import { MAX_IMAGES, MAX_IMAGE_CHARS, estimateImageTokens, estimateTextTokens, ALLOWED_IMAGE_RE, ALLOWED_IMAGE_ERROR } from '../utils/limits';
 import { resolveSeedContent } from '../sample/seed-content';
 import {
-  createReviewJob, getReviewJob, finalizeReviewJob, getRunningReviewJob, deleteReviewJob,
+  createReviewJob, getReviewJob, finalizeJobAfterFailure, getRunningReviewJob, deleteReviewJob,
   hasRunningReviewJob, REVIEW_JOB_STALE_MS,
 } from '../utils/review-jobs';
+// （finalizeReviewJob/markJobReviewId 在 services/review-job.ts 与清扫路径内使用）
 
 const api = new Hono<{ Bindings: Env; Variables: Vars }>();
 
@@ -626,6 +627,9 @@ api.post('/drafts/:id/review', userMiddleware, aiRateLimit, async (c) => {
   const holdOpts = {
     // 系统消息按内置默认（最大静态前缀）估：自定义模板时略高估，方向安全
     estInputTokens: estimateTextTokens(REVIEW_SYSTEM_PROMPT) + estUserBase
+      // estEntry 无 imageTokenEstimate 的车道（byok）回落 1600/张通用估值——旧实现按
+      // provider/model 推断（DeepSeek 1024）；此处拿不到 cfg，方向是多估（安全），settle 多退少补
+      //（审计 R1-B 🟡-7 记录为已知取舍）
       + estimateImageTokens(topicImages, undefined, undefined, estEntry?.imageTokenEstimate) * (topicImages.length ? 2 : 0)
       + (topicImages.length ? estImageTextTokens : 2 * estUserBase),
     maxOutputTokens: maxOutputFor(estEntry, 6144),
@@ -680,6 +684,8 @@ api.post('/drafts/:id/review', userMiddleware, aiRateLimit, async (c) => {
         active_started_at: active?.started_at ?? null,
       }, 429);
     }
+    // 非 UNIQUE 错误（D1 抖动）也要释放预扣（审计 R1-B 🟡-1：此前直接 throw 会冻结 15min）
+    await billing.releaseQuietly(c.env, holdInfo.holdId, userId);
     throw err;
   }
   // 创建工作流实例（instance id = jobId，天然唯一）；失败 → 删任务行 + 释放预扣
@@ -709,24 +715,31 @@ api.get('/review-jobs/:id', userMiddleware, async (c) => {
   let status = job.status;
   let error = job.error;
   if (status === 'running' && Date.now() - job.started_at > REVIEW_JOB_STALE_MS) {
+    // review 已落库（review_id 非空）→ 补记 complete 绝不标 failed（审计 R1-B 🟠-1）
     const staleBody = { error: '批改任务超时（后台执行未在预期时间内完成），请重试', code: 'job_stale' };
-    await finalizeReviewJob(c.env, job.id, 'failed', undefined, staleBody);
+    await finalizeJobAfterFailure(c.env, job.id, staleBody);
     if (job.hold_mode === 'hold' && job.hold_id) await billing.releaseQuietly(c.env, job.hold_id, job.user_id);
-    try {
-      const inst = await c.env.REVIEW_WORKFLOW.get(job.id);
-      // cancel() 在现行运行时存在；安装版 workers-types 类型滞后 → 结构化断言（同 review-jobs.ts）
-      await (inst as unknown as { cancel: () => Promise<void> }).cancel();
-    } catch { /* 已结束 */ }
-    status = 'failed';
-    error = JSON.stringify(staleBody);
+    if (!job.review_id) {
+      try {
+        const inst = await c.env.REVIEW_WORKFLOW.get(job.id);
+        // cancel() 在现行运行时存在；安装版 workers-types 类型滞后 → 结构化断言（同 review-jobs.ts）
+        await (inst as unknown as { cancel: () => Promise<void> }).cancel();
+      } catch { /* 已结束 */ }
+    }
+    status = job.review_id ? 'complete' : 'failed';
+    error = job.review_id ? null : JSON.stringify(staleBody);
   }
+  // recovered-complete 场景（review 已落库但 persist 收尾中断）：job 行 result_json 可能仍空
+  // ——合成最小 body（前端 finishReview 只按 review_id reload 详情即可正确渲染）
+  const resultJson = job.result_json
+    ?? (job.review_id ? JSON.stringify({ review_id: job.review_id, persisted: true, recovered: true }) : null);
   return c.json({
     status,
     started_at: job.started_at,
     elapsed_ms: Date.now() - job.started_at,
     essay_id: job.essay_id,
     draft_id: job.draft_id,
-    body: job.result_json ? parseJsonField<Record<string, unknown>>(job.result_json, {}, `job:${job.id}`) : undefined,
+    body: resultJson ? parseJsonField<Record<string, unknown>>(resultJson, {}, `job:${job.id}`) : undefined,
     error: error ? parseJsonField<Record<string, unknown>>(error, {}, `job-err:${job.id}`) : undefined,
   });
 });

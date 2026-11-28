@@ -16,6 +16,8 @@ CREATE TABLE review_jobs (
   finished_at INTEGER,
   result_json TEXT,                        -- complete 时的最终响应体（与旧 200 响应同形状；48h 后修剪）
   error TEXT,                              -- failed 时的 {error, code?, rate_limited?} JSON
+  review_id INTEGER,                       -- persist 步 INSERT 成功后立即回填：终态化对账依据——
+                                           -- review 已落库时绝不许标 failed（诱导重试=付费双烧，审计 R1-B 🟠-1）
   updated_at INTEGER NOT NULL
 );
 CREATE INDEX idx_review_jobs_user ON review_jobs(user_id, status);
