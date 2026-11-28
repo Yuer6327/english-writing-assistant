@@ -38,6 +38,7 @@ import { shouldForceHarden } from '../utils/audit';
 import { scanTopicImages, type ImageTextScan } from '../utils/image-text';
 import { seedSampleEssay } from '../sample/seed';
 import { MAX_IMAGES, MAX_IMAGE_CHARS, estimateImageTokens, estimateTextTokens, ALLOWED_IMAGE_RE, ALLOWED_IMAGE_ERROR } from '../utils/limits';
+import { resolveSeedContent } from '../sample/seed-content';
 
 const api = new Hono<{ Bindings: Env; Variables: Vars }>();
 
@@ -244,8 +245,11 @@ api.get('/essays', userMiddleware, async (c) => {
   const rows = await c.env.DB.prepare(
     `SELECT e.id, e.title, e.genre, e.created_at, e.updated_at,
             (SELECT COUNT(*) FROM drafts WHERE essay_id = e.id) AS draft_count,
-            (SELECT json_extract(r.result, '$.score') FROM reviews r JOIN drafts d ON r.draft_id = d.id
-              WHERE d.essay_id = e.id ORDER BY r.id DESC LIMIT 1) AS latest_score
+            -- score 列（迁移 0009）：分数从 result JSON 解耦。种子哨兵化后 result 不再可
+            -- json_extract（SQLite 对非法 JSON 抛错，工单 §6.2 致命坑）；「最新一条」判定
+            -- 仍是 ORDER BY id DESC（插入序），语义与旧实现完全一致
+            (SELECT r2.score FROM reviews r2 JOIN drafts d2 ON r2.draft_id = d2.id
+              WHERE d2.essay_id = e.id ORDER BY r2.id DESC LIMIT 1) AS latest_score
      FROM essays e WHERE e.user_id = ? ORDER BY e.updated_at DESC LIMIT 200`,
   ).bind(userId).all<{ id: number; title: string; genre: string; created_at: string; updated_at: string; draft_count: number; latest_score: number | null }>();
 
@@ -288,7 +292,7 @@ api.get('/essays/:id', userMiddleware, async (c) => {
   for (let i = 0; i < draftIds.length; i += 90) {
     const chunk = draftIds.slice(i, i + 90);
     const rows = await c.env.DB.prepare(
-      `SELECT id, draft_id, result, model, reviewed_text, created_at FROM reviews
+      `SELECT id, draft_id, result, model, reviewed_text, created_at, content_key FROM reviews
        WHERE draft_id IN (${chunk.map(() => '?').join(',')}) ORDER BY id ASC`,
     ).bind(...chunk).all<any>();
     reviews.push(...rows.results);
@@ -317,7 +321,8 @@ api.get('/essays/:id', userMiddleware, async (c) => {
       review_count: d.review_count, created_at: d.created_at,
       reviews: reviews.filter(r => r.draft_id === d.id).map(r => ({
         id: r.id, model: r.model, created_at: r.created_at, reviewed_text: r.reviewed_text ?? null,
-        result: normalizeReviewShape(parseJsonField(r.result, {}, `review:${r.id}`)),
+        // content_key 解析（种子哨兵行 → 常量正文；真实行原样）——单一入口 resolveSeedContent
+        result: normalizeReviewShape(parseJsonField(resolveSeedContent(r.content_key, r.result), {}, `review:${r.id}`)),
       })),
     })),
     polishes: polishes.map(p => ({
@@ -479,12 +484,21 @@ api.put('/drafts/:id', userMiddleware, async (c) => {
   if (text.length > MAX_ESSAY_CHARS) return c.json({ error: '稿件内容过长' }, 400);
 
   const draft = await c.env.DB.prepare(
-    'SELECT id, essay_id FROM drafts WHERE id = ? AND user_id = ?',
-  ).bind(draftId, userId).first<{ id: number; essay_id: number }>();
+    'SELECT id, essay_id, text, content_key FROM drafts WHERE id = ? AND user_id = ?',
+  ).bind(draftId, userId).first<{ id: number; essay_id: number; text: string | null; content_key: string | null }>();
   if (!draft) return c.json({ error: '稿件不存在' }, 404);
 
-  await c.env.DB.prepare('UPDATE drafts SET text = ?, word_count = ? WHERE id = ?')
-    .bind(text, countWords(text), draftId).run();
+  // 改稿前正文（种子骨架行先解析 content_key → 真实正文；真实行即当前 text）。
+  // 用于回填 reviewed_text 的 NULL 前值：「稿件已修改，建议重新批改」提示依赖它
+  //（批改时与正文一致的快照存 NULL，正文一改即可比出差异——工单 E5.2②/D§6.7）
+  const previousText = resolveSeedContent(draft.content_key, draft.text);
+  await c.env.DB.batch([
+    c.env.DB.prepare('UPDATE reviews SET reviewed_text = ? WHERE draft_id = ? AND reviewed_text IS NULL')
+      .bind(previousText, draftId),
+    // copy-on-write：骨架行（content_key 引用常量）首次编辑 → 落真实正文（工单【D】）
+    c.env.DB.prepare('UPDATE drafts SET text = ?, word_count = ?, content_key = NULL WHERE id = ?')
+      .bind(text, countWords(text), draftId),
+  ]);
   await c.env.DB.prepare("UPDATE essays SET updated_at = datetime('now') WHERE id = ?").bind(draft.essay_id).run();
   return c.json({ ok: true, word_count: countWords(text) });
 });
@@ -577,8 +591,8 @@ async function runReview(c: Context<{ Bindings: Env; Variables: Vars }>): Promis
   if (draftId === null) return c.json({ error: '稿件不存在' }, 404);
 
   const draft = await c.env.DB.prepare(
-    'SELECT id, essay_id, version, text FROM drafts WHERE id = ? AND user_id = ?',
-  ).bind(draftId, userId).first<{ id: number; essay_id: number; version: number; text: string }>();
+    'SELECT id, essay_id, version, text, content_key FROM drafts WHERE id = ? AND user_id = ?',
+  ).bind(draftId, userId).first<{ id: number; essay_id: number; version: number; text: string | null; content_key: string | null }>();
   if (!draft) return c.json({ error: '稿件不存在' }, 404);
 
   const essay = await c.env.DB.prepare(
@@ -623,10 +637,10 @@ async function runReview(c: Context<{ Bindings: Env; Variables: Vars }>): Promis
   let prevReview: { score: number; issues: { quote: string; type: string; correction: string }[] } | null = null;
   if (prevDraft) {
     const prevRow = await c.env.DB.prepare(
-      'SELECT result FROM reviews WHERE draft_id = ? ORDER BY id DESC LIMIT 1',
-    ).bind(prevDraft.id).first<{ result: string }>();
+      'SELECT result, content_key FROM reviews WHERE draft_id = ? ORDER BY id DESC LIMIT 1',
+    ).bind(prevDraft.id).first<{ result: string | null; content_key: string | null }>();
     if (prevRow) {
-      const parsed = parseJsonField<any>(prevRow.result, {});
+      const parsed = parseJsonField<any>(resolveSeedContent(prevRow.content_key, prevRow.result), {});
       if (typeof parsed?.score === 'number' && Array.isArray(parsed?.issues)) {
         prevReview = { score: parsed.score, issues: parsed.issues };
       }
@@ -659,7 +673,9 @@ async function runReview(c: Context<{ Bindings: Env; Variables: Vars }>): Promis
   // ── 输入侧防护（提示词注入）──
   // 稿件入库时已剥过不可见字符，这里再洗一次兜住存量数据（幂等）。
   // essayText 同时作为「送模型的作文」与「quote 校验基准」，两处必须同一份文本。
-  const cleaned = stripInvisible(draft.text);
+  // 种子骨架行（content_key 非空）先解析出真实正文，与真实行走完全相同的清洗链
+  const draftRawText = resolveSeedContent(draft.content_key, draft.text);
+  const cleaned = stripInvisible(draftRawText);
   const essayText = cleaned.text;
   const injection = scanInjection(essayText, cleaned.removed, cleaned.tagged);
   // 题面同样是学生可控文本（可自填题目），命中高置信注入时与正文同等处理；
@@ -1342,16 +1358,17 @@ async function runReview(c: Context<{ Bindings: Env; Variables: Vars }>): Promis
     // 全等，44KB 级纯冗余）。必须 === 实比——入库时 stripInvisible + 换行归一可能造成差异，
     // 不相等就走 else 分支照常存快照。「稿件已修改」提示依赖改稿时回填 NULL 前值
     //（见 PUT /drafts/:id），NULL 恒不误报。
-    const reviewedTextSnapshot = essayText === draft.text ? null : essayText;
+    const reviewedTextSnapshot = essayText === draftRawText ? null : essayText;
+    // score 独立列（迁移 0009）：列表 latest_score 读 r.score，与 result JSON 解耦
     const stmts = [needsGuard
       ? c.env.DB.prepare(
-        `INSERT INTO reviews (draft_id, essay_id, user_id, result, model, reviewed_text, meta)
-         SELECT ?, ?, ?, ?, ?, ?, ?${guardPrefix}${dailyGuardSql}`,
-      ).bind(draftId, draft.essay_id, userId, JSON.stringify(result), model, reviewedTextSnapshot, meta, ...guardArgs)
+        `INSERT INTO reviews (draft_id, essay_id, user_id, result, score, model, reviewed_text, meta)
+         SELECT ?, ?, ?, ?, ?, ?, ?, ?${guardPrefix}${dailyGuardSql}`,
+      ).bind(draftId, draft.essay_id, userId, JSON.stringify(result), result.score, model, reviewedTextSnapshot, meta, ...guardArgs)
       : c.env.DB.prepare(
-        `INSERT INTO reviews (draft_id, essay_id, user_id, result, model, reviewed_text, meta)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      ).bind(draftId, draft.essay_id, userId, JSON.stringify(result), model, reviewedTextSnapshot, meta)];
+        `INSERT INTO reviews (draft_id, essay_id, user_id, result, score, model, reviewed_text, meta)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).bind(draftId, draft.essay_id, userId, JSON.stringify(result), result.score, model, reviewedTextSnapshot, meta)];
     // 免费次数计次：按 countsAsFree（tier 判定），longcat 走下方独立 kind='longcat'。
     // 计次语句一律条件化（changes()=1）：守卫让 reviews INSERT 落空时绝不写计数行——
     // 否则 0008 删掉日唯一索引后，落败请求会留下「无批改的计次」（顶高日额度、
@@ -1474,15 +1491,15 @@ api.post('/essays/:id/polish', userMiddleware, aiRateLimit, async (c) => {
   const bodyDraftId = parseId(body.draft_id);
   if (bodyDraftId !== null) {
     const d = await c.env.DB.prepare(
-      'SELECT id, text FROM drafts WHERE id = ? AND essay_id = ? AND user_id = ?',
-    ).bind(bodyDraftId, essayId, userId).first<{ id: number; text: string }>();
-    if (d) { contextDraftId = d.id; contextText = d.text; }
+      'SELECT id, text, content_key FROM drafts WHERE id = ? AND essay_id = ? AND user_id = ?',
+    ).bind(bodyDraftId, essayId, userId).first<{ id: number; text: string | null; content_key: string | null }>();
+    if (d) { contextDraftId = d.id; contextText = resolveSeedContent(d.content_key, d.text); }
   }
   if (!contextText) {
     const d = await c.env.DB.prepare(
-      'SELECT id, text FROM drafts WHERE essay_id = ? AND user_id = ? ORDER BY version DESC LIMIT 1',
-    ).bind(essayId, userId).first<{ id: number; text: string }>();
-    if (d) { contextDraftId = d.id; contextText = d.text; }
+      'SELECT id, text, content_key FROM drafts WHERE essay_id = ? AND user_id = ? ORDER BY version DESC LIMIT 1',
+    ).bind(essayId, userId).first<{ id: number; text: string | null; content_key: string | null }>();
+    if (d) { contextDraftId = d.id; contextText = resolveSeedContent(d.content_key, d.text); }
   }
 
   // 全文润色必须有稿件；放在扣费前判断，避免"扣了冻结额度才发现没得润色"
