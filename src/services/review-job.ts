@@ -972,19 +972,27 @@ export async function persistReview(
     lane: laneLabel(p.lane, cfg.entry), // free / paid / byok
     quota,
   };
-  // finalize complete 带 D1 抖动重试（2 次）：INSERT 已成功后这里是「必须成功」的关键收尾
+  // finalize complete 带 D1 抖动重试（2 次）：INSERT 已成功后这里是「必须成功」的关键收尾。
+  // finalizeReviewJob 返回 boolean——false = 落 0 行（行已被清扫误标 failed 而本链晚到完成，
+  // 审计 R3 🟡-1：此前只按「抛错」判定，这条不抛错路径会绕过翻正、让行级状态停留 failed）。
   for (let i = 0; i < 2; i++) {
     try {
-      await finalizeReviewJob(env, p.jobId, 'complete', JSON.stringify(body));
+      const ok = await finalizeReviewJob(env, p.jobId, 'complete', JSON.stringify(body));
+      if (!ok) {
+        await recoverToComplete(env, p.jobId, JSON.stringify(body));
+        console.error('[review] job 行曾被误标 failed，已单向翻正 complete（晚到 persist 自愈）');
+      }
       return { status: 200, body };
     } catch (err) {
       console.error(`[review] job 终态化失败（第 ${i + 1}/2 次）:`, err instanceof Error ? err.message : err);
       await new Promise(r => setTimeout(r, 300));
     }
   }
-  // 两次抛错都失败：若行已被清扫误标 failed 而本链晚到完成（审计 R2 🟠-1 窗口 3），
+  // 两次抛错都失败：若行已被清扫误标 failed 而本链晚到完成并回填了 review_id——
   // 尝试单向翻正 failed→complete（仅 review_id 非空时可行）；review_id 回填也失败过的话
   // 行留 running → 20min 清扫 → 对账后 recovered-complete。两条兜底都不会误标 failed。
+  // （挂账 🟡-2：mark 也彻底失败的深洞——review_id 恒 NULL 的行对账只能标 failed，
+  // 根治需反向对账锚 reviews.meta.job_id，量级小概率极低，本轮不做。）
   try {
     await recoverToComplete(env, p.jobId, JSON.stringify(body));
   } catch (err) {

@@ -76,8 +76,8 @@ import { readFileSync, existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 {
-  // esbuild 打包后 __dirname 在 .wrangler/test/ 下：向上找 package.json 定位仓库根
-  let here = dirname(fileURLToPath(import.meta.url));
+    // esbuild 打包后 import.meta.url 在 .wrangler/test/ 下：向上找 package.json 定位仓库根
+    let here = dirname(fileURLToPath(import.meta.url));
   while (!existsSync(join(here, 'package.json'))) here = dirname(here);
   const src = readFileSync(join(here, 'src', 'sample', 'seed.ts'), 'utf8');
   // 父行定位子查询的内插展开（占位符藏在 essayIdSub/draftIdSub 里，必须递归展开再计数）
