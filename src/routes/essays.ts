@@ -55,12 +55,13 @@ const maxOutputFor = (entry: billing.CatalogEntry | null | undefined, base: numb
   return Math.max(base * entry.maxOutputFactor, Number.isFinite(entry.maxOutputMin!) ? entry.maxOutputMin! : 0);
 };
 
-/** 车道时间预算（毫秒）：推理通道思考+生成更慢，心跳保活下放宽到 5 分钟（catalog budgetMs 下发）。
+/** 车道时间预算（毫秒）：推理通道思考+生成更慢，心跳保活下放宽到 10 分钟（catalog budgetMs 下发，
+ *  缺省 600s 兜底）。等待不烧 token/不占 CPU，预算只是防自掐的天花板，正常速度调用不受影响。
  *  两处用途：辅助链（检测/预清洗/盲评/采样）以路由入口起算封顶；主调用在发起时刻单独取一次
  *  预算（见 runReview mainDeadline）——2026-11-28 调研：180s 链预算下前置链烧 15~35s，
  *  主调用 ~150s 被 ai.ts 逐 chunk deadline 检查自掐，长文批改必超时。 */
 const aiBudgetFor = (entry: billing.CatalogEntry | null | undefined, startedAt: number): number =>
-  startedAt + (entry?.budgetMs ?? 180_000);
+  startedAt + (entry?.budgetMs ?? 600_000);
 
 /** billing 错误 → HTTP 响应（402 等直接透传，code 供前端分流） */
 function billingFail(err: unknown): { body: { error: string; code?: string }; status: number } {
@@ -652,7 +653,7 @@ async function runReview(c: Context<{ Bindings: Env; Variables: Vars }>): Promis
     const fail = aiConfigFail(err);
     return c.json(fail.body, fail.status);
   }
-  // 流式 + 心跳下不再受 ~100s 边缘空闲限制；预算按车道放宽（推理通道 5 分钟，catalog budgetMs 下发）
+  // 流式 + 心跳下不再受 ~100s 边缘空闲限制；预算按车道放宽（推理通道 10 分钟，catalog budgetMs 下发）
   const aiDeadline = aiBudgetFor(cfg.entry, startedAt);
   // 客户端断开 → 取消全部在途上游调用（白烧共享 key 的资源口子，2026-11-06 审计 P2）。
   // 批改链路一次最多 ~10 次上游调用（3 采样 + 双通道语义检测 + 双通道预清洗 + B 盲评

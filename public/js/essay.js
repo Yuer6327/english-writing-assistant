@@ -321,7 +321,8 @@ async function resumePendingReview(essayId, gen) {
     activeDraftId = draftId;
     renderTabs(); renderDraftPanel(); renderReview();
     try {
-      for (let i = 0; i < 60; i++) {
+      // 3s × 200 = 10min：覆盖拉高后的批改链最坏时长（主调用预算 budgetMs=600s，2026-11-28）
+      for (let i = 0; i < 200; i++) {
         await sleep(3000);
         if (gen !== generation) return;
         const data = await api.getEssay(essayId);
