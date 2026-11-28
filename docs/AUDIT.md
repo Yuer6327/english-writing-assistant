@@ -250,6 +250,11 @@ export function validatePromptTemplate(content: string): { ok: true } | { ok: fa
 
 **验收** 三稿带图的作文，`GET /api/essays/:id` 响应体 < 200KB；工作台照常可用。
 
+> **2026-11-28 后记**：改法 2 的 `GET /api/drafts/:id/images`「查看原图」UI 此后一直没做，
+> 照片存 3 个月读了 0 次 → 该端点已随工单【B】（RESOURCE-AUDIT §3①）**删除**，`ocr_images`
+> 列停写、存量由迁移 0010 清空（OCR 文字在 `drafts.text`、书写质量在 `handwriting_score`，
+> 均不依赖图片）；改法 1 的 `ocr_image_count` 保留字段恒 0，形状稳定。
+
 ### [x] P1-5 并发锁加 TTL 与 owner token
 
 **位置** `src/utils/inflight.ts`、调用点 `src/routes/essays.ts`

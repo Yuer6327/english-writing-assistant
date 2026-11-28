@@ -219,7 +219,10 @@ npx wrangler d1 execute writing-assistant-db --local --command \
 
 **P2 · 图片指纹**
 
-同一账号反复上传同一张图（题图或手写稿）→ 疑似固定套路。需存图 hash，可用 `drafts.ocr_images` 现成字段的 sha256，不需要新列。
+同一账号反复上传同一张图（题图或手写稿）→ 疑似固定套路。~~可用 `drafts.ocr_images` 现成字段的 sha256~~
+**（2026-11-28 更新：`ocr_images` 已整体退役——照片存 3 个月读了 0 次，迁移 0010 清空、服务端停写，
+原方案的"现成字段"不复存在。开工时改为上传时在内存算 sha256 落独立小表/列（见 RESOURCE-AUDIT §3④）；
+同文件 `:144` 的「按图片 data URL sha256 记忆 10 分钟（isolate 内存）」缓存思路不受影响。）**
 
 ### 验收
 

@@ -7,6 +7,8 @@
 > **安全缺口见 [`docs/SECURITY-GAPS.md`](docs/SECURITY-GAPS.md)**（2026-11-02：自适应攻击 / 题图多模态注入 / 刷分监控三份工单）。提示词注入的现有防线与设计理由见 [`docs/INJECTION.md`](docs/INJECTION.md)。
 >
 > **运行时配置（2026-11-27）见 [`docs/ADMIN-CONFIG.md`](docs/ADMIN-CONFIG.md)**：管理员可在 `/admin` 页面可视化调整「默认模型 / 免费模型 / 车道启停 / 免费额度（含 billing 标签组档位）」，不需改代码或重新部署。模型库仍以 billing catalog 为唯一源（billing 新增运行时覆盖表）；免费额度以本仓 `system_settings.quota_config` 为唯一源。
+>
+> **资源占用（2026-11-28）见 [`docs/RESOURCE-AUDIT-2026-11-28.md`](docs/RESOURCE-AUDIT-2026-11-28.md)**：D1 存储 / 行读 / 前端带宽 / AI 调用链的实测盘点与「零质量影响」压缩路线图。改图片存储、种子播种、批改调用链或前端资源加载前先看那里。**注意 D1 单库硬上限是 500 MB（Free），不是 5 GB**（后者是账号级共享额度）。
 
 ## 线上地址与部署形态
 
@@ -91,7 +93,7 @@
 │   │   ├── validate.ts        # ★ AI 结果校验净化：safeScore 收敛、quote 命中原文、
 │   │   │                      #   加分规则强制（内容+语言<15 → 结构≤3）、数组封顶
 │   │   ├── api-config.ts      # getUserApiKey（主模型）/ getVisionConfig（视觉优先级解析）
-│   │   ├── crypto.ts / jwt.ts / rate-limit.ts / baidu-ocr.ts   # 照抄兄弟项目
+│   │   ├── jwt.ts / rate-limit.ts / baidu-ocr.ts   # 照抄兄弟项目（crypto.ts 已退役：BYOK 迁 billing 后零引用）
 │   └── sample/seed.ts         # 注册预置示例作文（与 AI 输出同构的烘焙数据）
 └── public/
     ├── index.html + js/index.js       # 作文列表 + 新建（图片压缩上传）
@@ -110,11 +112,12 @@
 
 ## 数据模型（migrations/0001_init.sql）
 
-- `users` / `api_keys`（api_keys 含 `provider`（byok/agnes）+ 可选 `vision_*` 三列：主模型不支持图片时单独指定视觉模型，空则视觉=主模型；BYOK 已迁 billing，该表仅历史备份）
+- `users` / ~~`api_keys`~~（BYOK 已迁 billing；该表零读写点，**迁移 0015 已删除**，`src/utils/crypto.ts` 同批退役）
 - `essays`：title, genre, topic_text, topic_images(JSON data URL), custom_prompt（user_id 可为 `guest:<id>`）
-- `drafts`：essay_id, version（1=一稿，删除中间稿不重排）, text, source(photo/text/polish), word_count, handwriting_score, ocr_images
-- `reviews`：draft_id, result(JSON=ReviewResult), model, **reviewed_text（批改时稿件快照，稿件后改不影响已出报告）**, meta(耗时/attempts/token/未定位问题统计), created_at
-- `polishes`：mode(fragment/full), fragment, instruction, result
+- `drafts`：essay_id, version（1=一稿，删除中间稿不重排）, text, source(photo/text/polish), word_count, handwriting_score, ~~ocr_images~~（**2026-11-28 退役**：照片零读取点，迁移 0010 清空、服务端停写）, content_key（**0012 起**：非空=种子骨架行，正文在 `src/sample/seed-content.ts` 常量；用户编辑即 copy-on-write 置 NULL）
+- `reviews`：draft_id, result(JSON=ReviewResult，种子行为 `{"__seed_ref":key}` 哨兵), score（**0009 起独立列**：列表 latest_score 读它，与 JSON 解耦）, model, **reviewed_text（与稿件正文逐字节一致时存 NULL——改稿时由 PUT /drafts/:id 回填改前正文，驱动「稿件已修改」提示）**, meta, content_key, created_at
+- `review_jobs`（**0014，P2**）：批改任务账本 = 跨 isolate 并发锁（user_id 部分唯一索引）+ 任务状态机（running→complete/failed/canceled）+ result_json（complete 响应体，48h 修剪）；id 同时是 Workflow instance id
+- `polishes`：mode(fragment/full), fragment, instruction, result（**2026-11-28 起只写摘要 JSON**：完整结果只在当次 HTTP 响应，行内从不被读回）
 - `prompt_templates`：PRIMARY KEY(user_id, **genre**) —— 每个模式一行、独立保存与恢复；内置默认在代码里
 - `quota_events`（0002）：user_id, day(北京日期), kind(review/ocr/longcat), essay_id, draft_id —— **成功**才写一行，额度状态/门禁都由它算
 - `system_settings`（0007）：key/value JSON —— 目前只有 `quota_config`（额度数值单源，管理员在 `/admin` 改；60s isolate 缓存）
@@ -146,7 +149,7 @@
 - **进页必须先 `silkScope(session.id)` 再有任何 silkGet/silkPut**（index/essay/settings 的 init 开头）：身份键与 cookie 真实身份对齐，异身份条目整仓清理（同身份跨刷新保留）。
 - **写路径成功后必须 `silkDrop` 对应快照**：列表聚合字段（稿数/得分/更新时间）变化 → `silkDrop('essays')`（essay.js 全部写路径 + index.js createEssay）；兑换到账 → `silkDrop('billing')`；BYOK/Agnes 保存 → `silkDrop('apistatus')`。漏掉的直接后果是 <5s 复验捷径内回列表看到写前数据。
 - 印章（`stampHtml`/`bindStamp`）：真 `<button>`（键盘可激活），显示「缓存数据 · N 秒前」；复验成功即摘（数据没变=快照即最新），复验失败保留如实标龄；印章点击走 `force`（跳过快照直接取网络）。快照年龄 >10s 才显示。
-- essay 详情快照**含图时剥掉 topic_images/ocr_images 并打 `silkSlim` 标记**（data URL 一组 >1MB，几篇写满 sessionStorage 配额后所有缓存静默失效）：silkSlim 快照不走 <5s 捷径、复验指纹不同自动重渲染补图；无图作文原样入缓存。见 essay.js `stripHeavyImages`。
+- essay 详情快照**含图时剥掉 topic_images 并打 `silkSlim` 标记**（data URL 一组 >1MB，几篇写满 sessionStorage 配额后所有缓存静默失效；手写原图已退役，`ocr_images` 剥离分支已删）：silkSlim 快照不走 <5s 捷径、复验指纹不同自动重渲染补图；无图作文原样入缓存。见 essay.js `stripHeavyImages`。
 - swup 每次导航先 `primeSession()`（api.js）：悬停 150ms 驻留/按下/键盘聚焦/切页启动四个入口并行重取会话（在途去重防游客双 wg cookie；`sessionCache` 距**网络取回** <5s 直接复用手势窗口——悬停→点击实际 ≤2s），页面 init 的 `getSession` 命中缓存或在途请求、会话 RTT **与过渡并行被动画掩盖**；>5s 或无缓存一律作废重取。会话请求失败（非 401）有 5s 负缓存：同一手势至多一条 toast/一次请求。身份边界（≤5s × 跨标签页换号，仅同设备物理用户）：三种已知表现——旧身份快照短暂显示、复验把新 cookie 数据写进旧身份 silk 键、吊销场景下 UI 短暂混合旧名与游客额度——下一次导航按真实身份整仓清理自愈，已在 api.js primeSession 注释逐条明示。**新增 `getSession(true)` 强制调用前必须审计其游客可达性**（force 绕过在途去重，游客可达路径上并发会双发 wg cookie）。
 - 展示上限：页面模块自定义 `SILK_STALE_MS = 10 分钟`（index.js/essay.js），silk.js 的 silkGet 默认参数同为 10 分钟；<5s 的快照免复验（但并行的 `beforeRender` 必须被 await，见 essay.js reload 的车道孤儿修复）。
 - 用户正在编辑/输入时（essay 编辑态、settings BYOK 表单聚焦）复验**不得覆盖其输入**：跳过重渲染或跳过字段填充。
@@ -241,8 +244,8 @@ curl -H "Cookie: s=test-cookie-1" http://127.0.0.1:8788/api/essays
 
 ## 已知取舍
 
-- 批改/润色为一次性 JSON 调用（无流式），免费通道实测 18-75 秒，前端按钮有"批改中（约 10-30 秒）"提示
-- 图片以 data URL 存 D1 文本列（≤3 张×300KB，个人工具规模够用；超出应换 R2）
+- **批改已迁 Cloudflare Workflows（2026-11-28 P2）**：POST 提交即 202 {job_id}，AI 链在工作流内异步执行（三步：prepare/ai-chain/persist，见 `src/services/review-job.ts`），前端轮询 `GET /api/review-jobs/:id`（3s）；断开连接不再取消批改——「可离开，结果会自动保存」是真语义；卡死由 */5min cron 清扫兜底。并发锁在 `review_jobs` 表（跨 isolate），润色/精修/OCR 仍是请求内联流式（进程内 Map 锁 + 与在飞批改互斥）。车道预算 catalog `budgetMs` 单源下发（internai/deepseek/longcat 600s，缺省 600s），主调用预算锚定发起时刻。
+- 图片以 data URL 存 D1 文本列（≤3 张×300KB，个人工具规模够用）。**扩容方向限定为「在 D1 内压缩」**——前端重编码（WebP）、内容寻址去重、base64→BLOB——**不迁移到外部存储**（R2 需绑信用卡，2026-11-28 用户明确排除）；D1 单库硬上限是 500 MB（Free），不是 5 GB。详见 [`docs/RESOURCE-AUDIT-2026-11-28.md`](docs/RESOURCE-AUDIT-2026-11-28.md)
 - 删除中间稿件后 version 出现空号，Tab 按剩余 version 展示（不重排，保持批改记录引用稳定）
 
 ## 运维须知
