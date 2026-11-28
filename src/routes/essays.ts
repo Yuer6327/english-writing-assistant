@@ -277,7 +277,7 @@ api.get('/essays/:id', userMiddleware, async (c) => {
 
   const drafts = await c.env.DB.prepare(
     `SELECT d.id, d.essay_id, d.version, d.text, d.source, d.word_count,
-            d.handwriting_score, d.created_at,
+            d.handwriting_score, d.created_at, d.content_key,
             (SELECT COUNT(*) FROM reviews WHERE draft_id = d.id) AS review_count
      FROM drafts d WHERE d.essay_id = ? ORDER BY d.version ASC`,
   ).bind(essayId).all<any>();
@@ -309,7 +309,9 @@ api.get('/essays/:id', userMiddleware, async (c) => {
       word_limits: GENRES[essay.genre] ?? GENRES['sh-gaokao-essay'],
     },
     drafts: drafts.results.map(d => ({
-      id: d.id, essay_id: d.essay_id, version: d.version, text: d.text,
+      // 种子骨架行（content_key 非空）先解析出真实正文——漏了这里详情/编辑/导出全空
+      //（审计 R1 🔴：工单 §6.6 点名的读点）
+      id: d.id, essay_id: d.essay_id, version: d.version, text: resolveSeedContent(d.content_key, d.text),
       source: d.source, word_count: d.word_count, handwriting_score: d.handwriting_score,
       // 停读手写原图（2026-11-28 工单【B】）：ocr_images 无任何读取点（该端点前端从未调用、
       // 此计数前端从不渲染、OCR 文字在 drafts.text、书写质量在 handwriting_score）。

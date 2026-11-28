@@ -605,3 +605,13 @@
 另：本审计范围外、但与本文 §4/§5.2 交叉的超时专项已全量落地——批改迁 Cloudflare Workflows（P2，
 commit `4967632`，轮询 3s×∞ 直至完成）、车道预算 600s（billing `9935829`）、并发锁 D1 化 + 429 订阅
 在飞任务（P1）。§5.2 的「轮询重复下载题图」随轮询端点化自然消解（轮询只回任务状态，不再拉全量详情）。
+
+### 8.1 审计循环 R1 修复（2026-11-29，独立子代理审计揪出）
+
+| 发现 | 修复 |
+|---|---|
+| 🔴 详情响应 `drafts[].text` 未走 resolveSeedContent——种子骨架行正文全空（详情/编辑/导出） | 详情 drafts SELECT 补 `d.content_key` + `text: resolveSeedContent(...)` |
+| 🔴 seed.ts 骨架 INSERT 绑定数错误（reviews 少内层 essayIdSub 一对、polishes 同）——新用户种子创建永远失败且列表加载反复重试 | 两条 reviews + polishes 绑定补齐（7/7/6 占位符），加绑定序注释 |
+| 🟠 swup.js/auth.js 内容变更（api.js import 戳）但其页面装载戳漏 bump | 全站 swup/auth 戳 → 20261128b（6 个 HTML） |
+| 🟡 前端拍照建稿仍上传 ocr_images 死载荷（每张 ~0.3-0.9MB） | createDraft 不再发送 + ocrImages 死变量清理 |
+| 🟡 0011 polishes 摘要化漏全文润色行（无 $.versions） | 补 `$.paragraph_changes` OR 分支 |

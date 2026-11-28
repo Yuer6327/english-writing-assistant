@@ -1145,7 +1145,6 @@ function openDraftModal(mode, prefill) {
   `, { title: '新建稿件' });
 
   let handwritingScore = null;
-  let ocrImages = [];
   let lastSource = prefill ? 'text' : 'text';
   let ocrPending = false;
   let textRevision = 0;
@@ -1220,7 +1219,6 @@ function openDraftModal(mode, prefill) {
       ta.value = res.text;
       textRevision++;
       handwritingScore = res.handwriting_score;
-      ocrImages = requestImages;
       lastSource = 'photo';
       modal.querySelector('#ocr-meta').innerHTML =
         (res.handwriting_score !== null && res.handwriting_score !== undefined
@@ -1267,11 +1265,12 @@ function openDraftModal(mode, prefill) {
     const essayId = state.essay.id;
     busyButton(btn, '保存中');
     try {
+      // 不再上传 ocr_images（工单【B】收尾，审计 R1 🟡#4）：服务端已停写手写原图，
+      // 照片只用于当次 OCR 得到文字/书写分——省掉每张 ~0.3-0.9MB 的纯死上传带宽
       const res = await api.createDraft(essayId, {
         text,
         source: lastSource,
         handwriting_score: lastSource === 'photo' ? handwritingScore : undefined,
-        ocr_images: lastSource === 'photo' ? ocrImages : [],
       });
       if (gen !== generation) return;
       silkDrop('essays'); // 列表的稿数已变：作废列表快照

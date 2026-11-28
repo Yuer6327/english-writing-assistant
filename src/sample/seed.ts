@@ -33,11 +33,13 @@ export async function seedSampleEssay(db: D1Database, userId: string): Promise<v
          VALUES (${essayIdSub}, ?, 1, '', 'text', ?, NULL, 'seed:v2:draft:1')`,
       ).bind(userId, title, userId, wc(V2_DRAFT_1)),
       // 批改骨架：result=合法 JSON 哨兵（绝不为空串——json_extract 对非法 JSON 抛错）、
-      // score 独立列写真值（列表徽章读 r.score）、reviewed_text=NULL（不误报「已修改」）
+      // score 独立列写真值（列表徽章读 r.score）、reviewed_text=NULL（不误报「已修改」）。
+      // 绑定序 = 占位符出现序：draftIdSub 内的 essayIdSub(userId,title) → 外层 essayIdSub
+      // (userId,title) → user_id → result → score，共 7 个（审计 R1 🔴：曾漏内层一对）
       db.prepare(
         `INSERT INTO reviews (draft_id, essay_id, user_id, result, score, model, reviewed_text, content_key)
          VALUES (${draftIdSub(1)}, ${essayIdSub}, ?, ?, ?, '示例数据（注册预置）', NULL, 'seed:v2:review:1')`,
-      ).bind(userId, title, userId, seedReviewRef('seed:v2:review:1'), V2_REVIEW_1.score),
+      ).bind(userId, title, userId, title, userId, seedReviewRef('seed:v2:review:1'), V2_REVIEW_1.score),
       db.prepare(
         `INSERT INTO drafts (essay_id, user_id, version, text, source, word_count, handwriting_score, content_key)
          VALUES (${essayIdSub}, ?, 2, '', 'text', ?, NULL, 'seed:v2:draft:2')`,
@@ -46,11 +48,13 @@ export async function seedSampleEssay(db: D1Database, userId: string): Promise<v
         `INSERT INTO reviews (draft_id, essay_id, user_id, result, score, model, reviewed_text, content_key)
          VALUES (${draftIdSub(2)}, ${essayIdSub}, ?, ?, ?, '示例数据（注册预置）', NULL, 'seed:v2:review:2')`,
       ).bind(userId, title, userId, seedReviewRef('seed:v2:review:2'), V2_REVIEW_2.score),
-      // 精修骨架：polishes.result 只写不读（工单 E5.3），存摘要；fragment 一并置空
+      // 精修骨架：polishes.result 只写不读（工单 E5.3），存摘要；fragment 一并置空。
+      // 绑定序：essayIdSub(userId,title) → draftIdSub(2) 内的 essayIdSub(userId,title) →
+      // user_id → result，共 6 个（审计 R1 🔴：曾漏内层一对）
       db.prepare(
         `INSERT INTO polishes (essay_id, draft_id, user_id, mode, fragment, instruction, result)
          VALUES (${essayIdSub}, ${draftIdSub(2)}, ?, 'fragment', '', '让结尾更有力量', ?)`,
-      ).bind(userId, title, userId,
+      ).bind(userId, title, userId, title, userId,
         JSON.stringify({ v: 2, kind: 'polish-summary', mode: 'fragment', versions: 3, seed: true })),
     ]);
   } catch (err: any) {

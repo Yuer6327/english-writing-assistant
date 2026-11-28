@@ -21,5 +21,9 @@ DROP INDEX IF EXISTS uq_quota_guest_draft;
 -- ③ polishes.result 摘要化（工单 E5.3）：只写不读（详情只取 id/draft_id/mode/created_at、
 --    前端从不渲染 state.polishes、导出不含 polishes）。存量行裁掉 versions/learnings 长文本；
 --    行级元数据（mode/fragment/instruction/created_at 列）不受影响。新写入已改为摘要对象。
+--    审计 R1 🟡#5：全文润色行（mode='full'）的 result 形状是 rewritten/paragraph_changes/summary
+--    （无 $.versions）→ 补 paragraph_changes 分支，两类行都裁。
 UPDATE polishes SET result = '{"v":2,"kind":"polish-summary","archived":true}'
- WHERE json_valid(result) AND json_extract(result, '$.versions') IS NOT NULL;
+ WHERE json_valid(result)
+   AND (json_extract(result, '$.versions') IS NOT NULL
+        OR json_extract(result, '$.paragraph_changes') IS NOT NULL);
