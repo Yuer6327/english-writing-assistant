@@ -275,7 +275,9 @@ api.get('/essays/:id', userMiddleware, async (c) => {
   if (!essay) return c.json({ error: '作文不存在' }, 404);
 
   const drafts = await c.env.DB.prepare(
-    `SELECT d.*, (SELECT COUNT(*) FROM reviews WHERE draft_id = d.id) AS review_count
+    `SELECT d.id, d.essay_id, d.version, d.text, d.source, d.word_count,
+            d.handwriting_score, d.created_at,
+            (SELECT COUNT(*) FROM reviews WHERE draft_id = d.id) AS review_count
      FROM drafts d WHERE d.essay_id = ? ORDER BY d.version ASC`,
   ).bind(essayId).all<any>();
 
@@ -575,12 +577,12 @@ async function runReview(c: Context<{ Bindings: Env; Variables: Vars }>): Promis
   if (draftId === null) return c.json({ error: '稿件不存在' }, 404);
 
   const draft = await c.env.DB.prepare(
-    'SELECT * FROM drafts WHERE id = ? AND user_id = ?',
+    'SELECT id, essay_id, version, text FROM drafts WHERE id = ? AND user_id = ?',
   ).bind(draftId, userId).first<{ id: number; essay_id: number; version: number; text: string }>();
   if (!draft) return c.json({ error: '稿件不存在' }, 404);
 
   const essay = await c.env.DB.prepare(
-    'SELECT * FROM essays WHERE id = ? AND user_id = ?',
+    'SELECT id, genre, topic_text, topic_images, custom_prompt FROM essays WHERE id = ? AND user_id = ?',
   ).bind(draft.essay_id, userId).first<{
     id: number; genre: string; topic_text: string; topic_images: string | null; custom_prompt: string | null;
   }>();
@@ -1113,7 +1115,10 @@ async function runReview(c: Context<{ Bindings: Env; Variables: Vars }>): Promis
           : `${baseUser}\n\n【重试提醒】上一次返回不合法（${lastErr}）。请严格按上述 JSON 格式输出，quote 必须逐字取自作文原文。`;
         const raw = await callAIStreaming(
           cfg.key, cfg.baseUrl, cfg.model, reviewSystem, userPrompt, true, contentParts, maxOutput, 0.2, mainDeadline, liveOpts(aiDeepOpts(cfg.entry)));
-        lastUsage = raw.usage;
+        // 结算漏计修复（工单 E5.5）：此前 lastUsage 直接覆盖，第 1 次尝试失败烧掉的
+        // token 从不进结算（token 计价车道的收费额只由 token 总量决定 → 平台真少收钱）。
+        // 改为累加；calls 计数维持 1 + 采样 + 盲评口径（重试吸收进 N=1 加价倍率记录）。
+        lastUsage = mergeUsage(lastUsage, raw.usage);
         const parsed = extractJSON(raw.content);
         if (parsed && typeof parsed === 'object' && parsed.error === 'illegible') {
           // 模型明确判定作文无法辨认：重试必然同样失败，释放预扣并友好返回（finally 释放并发锁）
@@ -1333,15 +1338,20 @@ async function runReview(c: Context<{ Bindings: Env; Variables: Vars }>): Promis
     if (isGuestLane) guardArgs.push(userId, draftId);
     if (dailyGuard) guardArgs.push(userId, beijingDay(), dailyGuard.limit);
     const needsGuard = isGuestLane || !!dailyGuard;
+    // reviewed_text 快照去重（工单 E5.2）：与稿件正文逐字节相同时存 NULL（实测 33/33 行
+    // 全等，44KB 级纯冗余）。必须 === 实比——入库时 stripInvisible + 换行归一可能造成差异，
+    // 不相等就走 else 分支照常存快照。「稿件已修改」提示依赖改稿时回填 NULL 前值
+    //（见 PUT /drafts/:id），NULL 恒不误报。
+    const reviewedTextSnapshot = essayText === draft.text ? null : essayText;
     const stmts = [needsGuard
       ? c.env.DB.prepare(
         `INSERT INTO reviews (draft_id, essay_id, user_id, result, model, reviewed_text, meta)
          SELECT ?, ?, ?, ?, ?, ?, ?${guardPrefix}${dailyGuardSql}`,
-      ).bind(draftId, draft.essay_id, userId, JSON.stringify(result), model, essayText, meta, ...guardArgs)
+      ).bind(draftId, draft.essay_id, userId, JSON.stringify(result), model, reviewedTextSnapshot, meta, ...guardArgs)
       : c.env.DB.prepare(
         `INSERT INTO reviews (draft_id, essay_id, user_id, result, model, reviewed_text, meta)
          VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      ).bind(draftId, draft.essay_id, userId, JSON.stringify(result), model, essayText, meta)];
+      ).bind(draftId, draft.essay_id, userId, JSON.stringify(result), model, reviewedTextSnapshot, meta)];
     // 免费次数计次：按 countsAsFree（tier 判定），longcat 走下方独立 kind='longcat'。
     // 计次语句一律条件化（changes()=1）：守卫让 reviews INSERT 落空时绝不写计数行——
     // 否则 0008 删掉日唯一索引后，落败请求会留下「无批改的计次」（顶高日额度、
@@ -1452,9 +1462,9 @@ api.post('/essays/:id/polish', userMiddleware, aiRateLimit, async (c) => {
   }
 
   const essay = await c.env.DB.prepare(
-    'SELECT * FROM essays WHERE id = ? AND user_id = ?',
+    'SELECT id, topic_text FROM essays WHERE id = ? AND user_id = ?',
   ).bind(essayId, userId).first<{
-    id: number; genre: string; topic_text: string;
+    id: number; topic_text: string;
   }>();
   if (!essay) return c.json({ error: '作文不存在' }, 404);
 
@@ -1591,10 +1601,13 @@ api.post('/essays/:id/polish', userMiddleware, aiRateLimit, async (c) => {
         }
       }
 
+      // polishes.result 只写不读（详情只取 4 列、前端从不渲染、导出不含 —— 工单 E5.3）：
+      // 存摘要对象（合法 JSON 满足 NOT NULL），完整结果已在本次 HTTP 响应里交付给前端。
       const insert = await c.env.DB.prepare(
         `INSERT INTO polishes (essay_id, draft_id, user_id, mode, fragment, instruction, result)
          VALUES (?, ?, ?, 'fragment', ?, ?, ?)`,
-      ).bind(essayId, contextDraftId, userId, fragment, instruction, JSON.stringify(parsedResult)).run();
+      ).bind(essayId, contextDraftId, userId, fragment, instruction,
+        JSON.stringify({ v: 2, kind: 'polish-summary', mode: 'fragment', versions: parsedResult.versions?.length ?? 0 })).run();
       return c.json({
         polish_id: insert.meta.last_row_id as number, mode: 'fragment', result: parsedResult,
         points_charged: charged, balance, lane: laneLabel(lane, cfg.entry),
@@ -1657,10 +1670,13 @@ api.post('/essays/:id/polish', userMiddleware, aiRateLimit, async (c) => {
       }
     }
 
+    // 与片段精修同口径：result 存摘要（完整结果已在响应里，工单 E5.3）。
+    // 全文润色结果形状是 rewritten/paragraph_changes/summary → 记 paragraph_changes 数。
     const insert = await c.env.DB.prepare(
       `INSERT INTO polishes (essay_id, draft_id, user_id, mode, fragment, instruction, result)
        VALUES (?, ?, ?, 'full', NULL, NULL, ?)`,
-    ).bind(essayId, contextDraftId, userId, JSON.stringify(parsedResult)).run();
+    ).bind(essayId, contextDraftId, userId,
+      JSON.stringify({ v: 2, kind: 'polish-summary', mode: 'full', changes: parsedResult.paragraph_changes?.length ?? 0 })).run();
     return c.json({
       polish_id: insert.meta.last_row_id as number, mode: 'full', result: parsedResult,
       points_charged: charged, balance, lane: laneLabel(lane, cfg.entry),
