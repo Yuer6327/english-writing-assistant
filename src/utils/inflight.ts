@@ -5,9 +5,10 @@
 // ============================================================
 
 const inflight = new Map<string, { ts: number; token: string }>();
-// 必须 ≥ 最深 AI 预算（catalog budgetMs=300s）+ 余量（R1 验证）：锁先于请求过期的话，
-// 长思考请求运行中途同用户可并发第二笔（双倍烧上游）。6min = 300s 预算 + 一倍缓冲。
-const LOCK_TTL_MS = 6 * 60_000;
+// 必须 ≥ 最深批改链总时长：主调用预算 catalog budgetMs=300s（2026-11-28 起锚定主调用发起时刻，
+// 不与链预算共享）+ 辅助链各自小 deadline（盲评/采样等 cap 合计 ~145s），最坏 ≈ 445s。
+// 锁先于请求过期的话，长思考请求运行中途同用户可并发第二笔（双倍烧上游）。9min = 最坏链 + 缓冲。
+const LOCK_TTL_MS = 9 * 60_000;
 
 export function tryAcquire(userId: string): string | null {
   // 惰性清扫：过期条目原本只在同一用户再次 acquire 时被覆盖，

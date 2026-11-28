@@ -55,7 +55,10 @@ const maxOutputFor = (entry: billing.CatalogEntry | null | undefined, base: numb
   return Math.max(base * entry.maxOutputFactor, Number.isFinite(entry.maxOutputMin!) ? entry.maxOutputMin! : 0);
 };
 
-/** 车道时间预算（毫秒）：推理通道思考+生成更慢，心跳保活下放宽到 5 分钟（catalog budgetMs 下发） */
+/** 车道时间预算（毫秒）：推理通道思考+生成更慢，心跳保活下放宽到 5 分钟（catalog budgetMs 下发）。
+ *  两处用途：辅助链（检测/预清洗/盲评/采样）以路由入口起算封顶；主调用在发起时刻单独取一次
+ *  预算（见 runReview mainDeadline）——2026-11-28 调研：180s 链预算下前置链烧 15~35s，
+ *  主调用 ~150s 被 ai.ts 逐 chunk deadline 检查自掐，长文批改必超时。 */
 const aiBudgetFor = (entry: billing.CatalogEntry | null | undefined, startedAt: number): number =>
   startedAt + (entry?.budgetMs ?? 180_000);
 
@@ -1101,6 +1104,9 @@ async function runReview(c: Context<{ Bindings: Env; Variables: Vars }>): Promis
     }
 
     // 调用 + 校验 + 一次严格重试
+    // 主调用预算锚定在发起时刻，不与前置链共享 aiDeadline（盲评/采样的耗时不再挤占主调用额度）；
+    // 两次尝试共享同一条绝对线，主阶段合计仍 ≤ budgetMs。
+    const mainDeadline = aiBudgetFor(cfg.entry, Date.now());
     let result = null as ReturnType<typeof sanitizeReview> | null;
     let lastErr = '';
     let attemptsUsed = 0;
@@ -1112,7 +1118,7 @@ async function runReview(c: Context<{ Bindings: Env; Variables: Vars }>): Promis
           ? baseUser
           : `${baseUser}\n\n【重试提醒】上一次返回不合法（${lastErr}）。请严格按上述 JSON 格式输出，quote 必须逐字取自作文原文。`;
         const raw = await callAIStreaming(
-          cfg.key, cfg.baseUrl, cfg.model, reviewSystem, userPrompt, true, contentParts, maxOutput, 0.2, aiDeadline, liveOpts(aiDeepOpts(cfg.entry)));
+          cfg.key, cfg.baseUrl, cfg.model, reviewSystem, userPrompt, true, contentParts, maxOutput, 0.2, mainDeadline, liveOpts(aiDeepOpts(cfg.entry)));
         lastUsage = raw.usage;
         const parsed = extractJSON(raw.content);
         if (parsed && typeof parsed === 'object' && parsed.error === 'illegible') {

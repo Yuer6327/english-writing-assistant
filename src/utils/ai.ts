@@ -160,7 +160,7 @@ export function friendlyAIError(err: unknown): string {
   if (isRateLimitMessage(raw)) {
     return '免费 AI 接口调用过于频繁（每分钟约 20 次），请稍等约 1 分钟再试';
   }
-  if (/abort|timed? ?out|调用超时/i.test(raw)) {
+  if (/abort|timed? ?out|调用超时|空闲超时/i.test(raw)) {
     return 'AI 接口响应超时，请稍后重试';
   }
   const status = raw.match(/^AI API error (\d{3})/)?.[1];
