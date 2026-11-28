@@ -7,7 +7,7 @@ import { Hono } from 'hono';
 import type { Context } from 'hono';
 import type { Env, Vars } from '../types';
 import { userMiddleware } from '../middleware/auth';
-import { aiRateLimit, aiConfigFail, rateLimitHit, clientIp, memberWriteLimitHit } from '../utils/rate-limit';
+import { aiRateLimit, aiConfigFail, rateLimitHit, clientIp, memberWriteLimitHit, agnesGlobalRateHit } from '../utils/rate-limit';
 import { callAI, callAIStreaming, extractJSON, friendlyAIError, isAIRateLimitError, ContentPart, type AIResult } from '../utils/ai';
 import {
   getVisionConfig, resolveLane, laneFromBody, getCatalog, aiCallOpts, aiDeepOpts, type Lane, type ResolvedConfig,
@@ -746,12 +746,14 @@ async function runReview(c: Context<{ Bindings: Env; Variables: Vars }>): Promis
   // ── 第9轮纵深：第二意见预清洗（agnes，恒可用、不依赖限时免费档）──
   // 单检测器漏检 = 零响应（无 span → 无 B 版盲评 → 无标记 → 无硬化），LongCat/免费档
   // 实测注入可抬分。预清洗统一走 agnes 车道（lane='agnes'）：与主车道跨模型互为第二意见；
-  // 主车道本身就是 Agnes 时复用 cfg（省一次解析与全局闸门占位），靠 PRECLEAN
-  // 提示词的变体侧重补盲区。解析失败（停用/限流）fail-open 跳过，绝不影响主链路。
+  // 主车道本身就是 Agnes 时复用 cfg（省一次解析），靠 PRECLEAN 提示词的变体侧重补盲区。
+  // 解析失败（停用/目录不可用）fail-open 跳过，绝不影响主链路。
+  // consumeAgnesSlot:false（工单 §5.6）：只解析不发请求，共享 18RPM 桶改由
+  // preCleanChannel 在真正发请求时扣——此前槽位被"只解析不调用"路径白白消耗。
   let precleanCfg: ResolvedConfig | null = cfg.provider === 'agnes' ? cfg : null;
   if (!precleanCfg) {
     try {
-      precleanCfg = await resolveLane(c.env, userId, 'agnes');
+      precleanCfg = await resolveLane(c.env, userId, 'agnes', { consumeAgnesSlot: false });
     } catch (err) {
       console.error('[review] 预清洗车道解析失败（跳过）:', err instanceof Error ? err.message : err);
     }
@@ -889,6 +891,7 @@ async function runReview(c: Context<{ Bindings: Env; Variables: Vars }>): Promis
           ? preCleanChannel(precleanCfg, essayText, {
               deadline: Math.min(chainStart + 15_000, aiDeadline),
               aiOpts: liveOpts(aiCallOpts(precleanCfg.entry)),
+              rateHit: agnesGlobalRateHit,
             })
           : Promise.resolve(null as PreCleanOutcome | null);
         // 第一波：essay 通道（语义 + 预清洗）。allSettled（R1 验证）：任一检测拒绝时
@@ -912,6 +915,7 @@ async function runReview(c: Context<{ Bindings: Env; Variables: Vars }>): Promis
           ? preCleanChannel(precleanCfg, topicClean.text, {
               deadline: Math.min(wave2Start + 15_000, aiDeadline),
               aiOpts: liveOpts(aiCallOpts(precleanCfg.entry)),
+              rateHit: agnesGlobalRateHit,
             })
           : Promise.resolve(null as PreCleanOutcome | null);
         const [topicR, topicPreR] = await Promise.allSettled([topicDetP, topicPreP] as const);

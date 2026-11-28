@@ -36,13 +36,20 @@ export function parsePreCleanSpans(text: string, content: string): InjectionSpan
   }
 }
 
-/** 对单个不可信文本通道跑一次预清洗检测。绝不 throw（fail-open 契约）。 */
+/** 对单个不可信文本通道跑一次预清洗检测。绝不 throw（fail-open 契约）。
+ *  opts.rateHit：agnes 全局共享桶闸门（真正要发请求时才扣——工单 §5.6 修复：
+ *  此前桶挂在 resolveLane 解析路径，槽位被"只解析不调用"的路径白白消耗）。
+ *  命中按 ok:false 处理（fail-open，审计记入 preclean.failed）。 */
 export async function preCleanChannel(
   cfg: ApiConfig,
   text: string,
-  opts: { deadline: number; aiOpts?: AICallOpts },
+  opts: { deadline: number; aiOpts?: AICallOpts; rateHit?: () => boolean },
 ): Promise<PreCleanOutcome> {
   try {
+    if (opts.rateHit?.()) {
+      console.error('[preclean] agnes 全局共享桶已满（跳过本轮预清洗，fail-open）');
+      return { ok: false, spans: [] };
+    }
     const raw = await callAI(
       cfg.key, cfg.baseUrl, cfg.model,
       PRECLEAN_SYSTEM_PROMPT, buildSemanticDetectUser(text),

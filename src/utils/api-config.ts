@@ -287,13 +287,18 @@ async function laneToService(env: Env, lane: Lane): Promise<{ serviceId: string;
   return { serviceId: entry.id, entry };
 }
 
-/** 按显式车道解析模型配置（路由层用） */
-export async function resolveLane(env: Env, userId: string, lane: Lane): Promise<ResolvedConfig> {
+/** 按显式车道解析模型配置（路由层用）。
+ *  opts.consumeAgnesSlot=false：只解析配置、不发 Agnes 上游请求的路径用（预清洗车道
+ *  解析）——共享 18RPM 桶改在「真正要发请求」时扣（工单 §5.6：此前槽位被"只解析不调用"
+ *  的路径消耗，真正在跑预清洗的调用反而没被计入）。 */
+export async function resolveLane(
+  env: Env, userId: string, lane: Lane, opts: { consumeAgnesSlot?: boolean } = {},
+): Promise<ResolvedConfig> {
   const { serviceId, entry } = await laneToService(env, lane);
   // Agnes 共享额度闸门：按 provider 判定而不是车道名——管理员可以把免费车道指向
   // Agnes（服务获得 lane='free'），也可把自定义服务标成 agnes；按车道名会漏拦共享桶。
   // 预清洗走 lane='agnes'，同样受此闸门保护（命中即 fail-open 跳过，不影响主链路）。
-  if (entry?.provider === 'agnes' && agnesGlobalRateHit()) throw new AgnesRateLimitError();
+  if (entry?.provider === 'agnes' && opts.consumeAgnesSlot !== false && agnesGlobalRateHit()) throw new AgnesRateLimitError();
   const cached = await getConfigCached(env, userId, serviceId);
   // 克隆后再做 env 感知改写，避免污染缓存对象（agnes dev mock 只对本请求生效）。
   // 只对内置服务生效：自定义服务的 baseUrl 由管理员填写，必须原样使用——

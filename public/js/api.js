@@ -406,9 +406,15 @@ export function loadScript(src, integrity) {
 }
 
 // ── 图片压缩（拍照稿/题目图片上传通用）──
-// 最长边 ≤1600px，JPEG 质量逐档下调至 ≤300KB（data URL 长度），
+// 最长边 ≤1600px，质量逐档下调至 ≤300KB（data URL 长度），
 // 兼顾手写识别清晰度与 D1 存储/请求体上限。
-export async function compressImageFile(file) {
+// 用途分档（2026-11-28 工单【C】）：opts.mime='image/webp' = 题目图（看图批改，三车道
+// VLM 均支持，生产 11 张实测比 JPEG 再小 36%~48% 且笔画掩码 Dice 0.988~0.996 更保真）；
+// 缺省 JPEG = 手写稿（走百度 OCR，按魔数识别格式，webp 支持不确定 → 不冒险）。
+// ⚠️ canvas.toDataURL 在不支持该格式的浏览器会「静默回落 PNG」（更大）——必须探测
+// 返回前缀，不是目标格式就退回 JPEG 路径。
+export async function compressImageFile(file, opts = {}) {
+  let mime = opts.mime === 'image/webp' ? 'image/webp' : 'image/jpeg';
   const img = await new Promise((resolve, reject) => {
     const url = URL.createObjectURL(file);
     const image = new Image();
@@ -431,9 +437,12 @@ export async function compressImageFile(file) {
   ctx.fillStyle = '#fff';
   ctx.fillRect(0, 0, width, height);
   ctx.drawImage(img, 0, 0, width, height);
+  if (mime === 'image/webp' && !canvas.toDataURL('image/webp', 0.9).startsWith('data:image/webp')) {
+    mime = 'image/jpeg';   // 浏览器不支持 WebP 编码（静默回落 PNG）→ 退 JPEG
+  }
   for (let q = 0.9; q >= 0.5; q -= 0.1) {
-    const url = canvas.toDataURL('image/jpeg', q);
+    const url = canvas.toDataURL(mime, q);
     if (url.length <= MAX_CHARS || q <= 0.5) return url;
   }
-  return canvas.toDataURL('image/jpeg', 0.5);
+  return canvas.toDataURL(mime, 0.5);
 }

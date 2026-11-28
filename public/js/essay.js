@@ -1141,6 +1141,7 @@ function openDraftModal(mode, prefill) {
     const gen = generation;
     const input = e.target;
     input.disabled = true;
+    // 手写稿保持 JPEG（工单【C】）：走百度 OCR，按魔数识别格式，webp 支持不确定不冒险
     const results = await Promise.allSettled(files.map(f => compressImageFile(f)));
     if (gen !== generation || modal !== wbModalEl) return;
     for (const result of results) {

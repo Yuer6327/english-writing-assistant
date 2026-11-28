@@ -113,7 +113,9 @@ function bindCreateForm(gen) {
     compressionPending = true;
     fileInput.disabled = true;
     syncCreateAvailability();
-    const results = await Promise.allSettled(files.map(f => compressImageFile(f)));
+    // 题目图 → WebP（工单【C】2026-11-28）：看图批改的 VLM 三车道均支持，实测比 JPEG
+    // 再省 36%~48% 且笔画保真更高；不支持 WebP 的浏览器会自动退回 JPEG
+    const results = await Promise.allSettled(files.map(f => compressImageFile(f, { mime: 'image/webp' })));
     if (gen !== generation) return;
     for (const result of results) {
       if (result.status === 'fulfilled') topicImages.push(result.value);
