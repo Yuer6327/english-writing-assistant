@@ -659,7 +659,7 @@ function renderDraftPanel() {
             ? `<button class="btn btn-primary" id="btn-save-draft" style="padding:5px 12px;font-size:13px">保存稿件</button>
                <button class="btn" id="btn-cancel-edit" style="padding:5px 12px;font-size:13px">取消</button>`
             : `${modelSelectHtml('review-model-select', reviewLane)}
-               <button class="btn btn-primary ${reviewPending ? 'btn-busy' : ''}" id="btn-review" style="padding:5px 12px;font-size:13px" ${reviewPending ? 'disabled title="预计约 1 分钟"' : (reviewExhausted ? 'title="今日免费次数已用完，点一下试试可切换的通道"' : '')}>${reviewPending ? '<span class="spinner spinner-sm"></span><span>批改中</span><span class="busy-time">约 1 分钟</span>' : (rv ? '重新批改' : '开始批改')}</button>
+               <button class="btn btn-primary ${reviewPending ? 'btn-busy' : ''}" id="btn-review" style="padding:5px 12px;font-size:13px" ${reviewPending ? 'disabled title="预计约 1 分钟"' : (reviewExhausted ? 'title="今日免费次数已用完，点一下试试可切换的通道"' : '')}>${reviewPending ? '<span class="spinner spinner-sm"></span><span>批改中</span><span class="busy-time">约 1 分钟</span>' : (rv ? `重新批改<span class="rv-words">${d.word_count} 词</span>` : `开始批改<span class="rv-words">${d.word_count} 词</span>`)}</button>
                <button class="btn" id="btn-edit-draft" style="padding:5px 12px;font-size:13px" ${reviewPending || rewritePending || deletePending ? 'disabled' : ''}>编辑稿件</button>
                <button class="btn" id="btn-new-draft" style="padding:5px 12px;font-size:13px" ${reviewPending || rewritePending || deletePending ? 'disabled' : ''} ${draftLocked ? `title="游客每篇最多 ${sessionQuota.draft_limit} 稿，登录后可继续写"` : ''}>✍️ 写${cnNum[d.version] || d.version + 1}稿${draftLocked ? ' 🔒' : ''}</button>
                <button class="btn ${rewritePending ? 'btn-busy' : ''}" id="btn-rewrite" style="padding:5px 12px;font-size:13px" ${rewritePending ? 'disabled title="预计约 1 分钟"' : reviewPending || deletePending ? 'disabled' : ''} ${rewriteLocked ? 'title="全文润色需要登录"' : ''}>${rewritePending ? '<span class="spinner spinner-sm"></span><span>润色中</span><span class="busy-time">约 1 分钟</span>' : `全文润色${rewriteLocked ? ' 🔒' : ''}`}</button>
@@ -933,6 +933,33 @@ function pollDelayMs(schedule, elapsedMs) {
   return 8000;
 }
 
+// 轮询休眠可被「回前台」打断（2026-11-29 手机端）：锁屏/切后台时 setTimeout 被
+// 系统节流、轮询停摆，回到前台本来要干等剩余间隔——visibilitychange 可见且有
+// 在途轮询休眠时立刻唤醒该轮（结果/odometer 随当轮 corrected）。只补一拍，
+// 不改变常规节奏与请求量（免费档额度约定）。多任务并发时最后注册者被唤醒，
+// 其余靠自身定时器兜底，均安全。
+let wakePoll = null;
+let wakeAt = 0;   // 本拍原计划唤醒时刻（回前台提前唤醒的节流基准）
+function sleepUntilWake(ms) {
+  return new Promise((resolve) => {
+    wakeAt = Date.now() + ms;
+    const t = setTimeout(done, ms);
+    function done() {
+      clearTimeout(t);
+      if (wakePoll === done) wakePoll = null;
+      resolve();
+    }
+    wakePoll = done;
+  });
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden || !wakePoll) return;
+  // 节流（2026-11-29 审计 R2）：仅当本拍剩余休眠 ≤5s 才提前唤醒——反复锁屏/切前台
+  // 不会打穿轮询节奏、烧免费档请求额度（剩余较长时让原 timer 兜底，最多多等几秒）
+  if (wakeAt - Date.now() > 5000) return;
+  wakePoll();
+});
+
 /** 按钮上的批改计时器：本地 1s ticker 驱动，与轮询解耦（2026-11-29）。
  *  数字滚轮式更新（odometer）；每轮轮询用服务端 elapsed_ms 校正——偏差 ≥1s 时平移本地
  *  基线，数字滚动跟随而非瞬间替换。prefers-reduced-motion 时退化为直接替换。
@@ -976,6 +1003,7 @@ function startElapsedCounter(btn, suffix) {
   };
   render(0);
   const tick = setInterval(() => {
+    if (document.hidden) return;   // 后台节流期跳过渲染：回前台由轮询 correct() 平移基线
     const sec = Math.max(0, Math.floor((Date.now() - base) / 1000));
     if (sec !== shown) render(sec);
   }, 1000);
@@ -1003,7 +1031,7 @@ async function pollReviewJob(jobId, gen, counter, lane) {
   const schedule = POLL_SCHEDULES[lane === 'free' || lane === 'longcat' ? 'fast' : 'slow'];
   const POLL_CAP_MS = 22 * 60 * 1000;
   for (;;) {
-    await sleep(pollDelayMs(schedule, Date.now() - startedAt));
+    await sleepUntilWake(pollDelayMs(schedule, Date.now() - startedAt));
     if (gen !== generation) throw new Error('页面已切换');
     if (Date.now() - startedAt > POLL_CAP_MS) {
       const err = new Error('批改等待超时，请稍后刷新页面查看结果（后台可能仍在执行）');
@@ -1226,7 +1254,7 @@ function openDraftModal(mode, prefill) {
     <div data-panel="photo" style="display:${mode === 'photo' ? 'block' : 'none'}">
       <div class="form-group">
         <label class="form-label">手写稿照片 <span style="font-weight:400;color:var(--text-light)">按顺序 · 最多 3 张</span></label>
-        <input type="file" id="draft-img-input" accept="image/*" multiple capture="environment">
+        <input type="file" id="draft-img-input" accept="image/*" multiple>
         <div class="img-thumbs" id="draft-img-thumbs"></div>
       </div>
       <div class="form-group">
@@ -1837,6 +1865,11 @@ function closeWbModal(expected = null, immediate = false) {
   if (wbModalKeydown) { document.removeEventListener('keydown', wbModalKeydown); wbModalKeydown = null; }
   const el = wbModalEl;
   wbModalEl = null;
+  // 手机端键盘兜底：iOS 对「移除聚焦元素」不派发 focusout（Chrome 会）——关弹窗时
+  // 键盘理应收起，显式失焦让 mobile.js 的 focusout 复查能收掉 kb-open 态
+  if (el && document.activeElement && el.contains(document.activeElement)) {
+    try { document.activeElement.blur(); } catch { /* 忽略 */ }
+  }
   // 焦点归还触发元素（元素已随重渲染移除时跳过）
   const back = wbModalReturnFocus;
   wbModalReturnFocus = null;

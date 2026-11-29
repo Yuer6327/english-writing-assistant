@@ -1,0 +1,249 @@
+/* ============================================================
+   mobile.css — 手机端适配层（2026-11-29）
+   设计定调（用户拍板）：复用站内现有设计语言（配色/卡片/按钮/导航形态不变），
+   只做苹果适配——浮动元素玻璃化、工作台主操作胶囊化 + 滚动收缩（iOS 26 Safari
+   网址栏行为）、safe-area、16px 输入根治 iOS 聚焦放大。
+   桌面（>640px 或 hover:hover）不命中其中任何规则 → 电脑端零回归。
+
+   挂载：不带 media 属性全局加载，文件内 @media 门是唯一生效条件——
+   「≤640px」与「触屏」两套作用域独立组合（平板也能吃到 16px 输入修复）。
+   第三段（键盘避让/安装引导 UI）不在宽度门内：html.kb-open 类与 .install-entry/
+   .pwa-ios-hint DOM 仅由 mobile.js 在触屏设备写入/创建（iPad >640px 同样需要），
+   桌面无这些类与 DOM → 恒不生效，零回归。
+
+   动效规格（apple-design）：只动 transform/opacity/padding（浮动小元素，合成器
+   友好）；滚动收缩属动量驱动的状态切换，统一用 iOS sheet 曲线
+   cubic-bezier(.32,.72,0,1)；prefers-reduced-motion 由 style.css 全局降级块统一
+   压成瞬时切换（duration 与 delay 都清零）。
+   ============================================================ */
+
+/* ===== A0 standalone 安装态安全区（桌面不命中）=====
+   viewport-fit=cover + black-translucent 是全局 meta：安装态（含 iPad/横屏）的
+   状态栏/刘海/横向安全区不随宽度门生效，这里按「桌面 24px 基准 + env()」补偿；
+   手机竖屏由下方 A1 复合门以 12px 基准接管（本段在后写的 A1 段之前，同特异性
+   后者胜）。浏览器 Safari 态 env() 为 0 → 声明等于原值，桌面零变化 */
+@media (display-mode: standalone) {
+  .navbar {
+    height: calc(var(--nav-h) + env(safe-area-inset-top));
+    padding-top: env(safe-area-inset-top);
+  }
+  /* iPad standalone（>640 不命中 A1 段）：锚点落点同步加高的导航栏 */
+  [id] { scroll-margin-top: calc(var(--nav-h) + env(safe-area-inset-top) + 16px); }
+  #toast-stack { bottom: calc(24px + env(safe-area-inset-bottom)); }
+  .site-footer { padding-bottom: calc(18px + env(safe-area-inset-bottom)); }
+}
+@media (display-mode: standalone) and (orientation: landscape) {
+  .navbar {
+    padding-left: calc(24px + env(safe-area-inset-left));
+    padding-right: calc(24px + env(safe-area-inset-right));
+  }
+  #toast-stack {
+    left: calc(24px + env(safe-area-inset-left));
+    right: calc(24px + env(safe-area-inset-right));
+  }
+}
+
+/* ===== A1 全局外壳 =====
+   第一门：≤640px 竖屏手机/窄窗口；第二门：横屏手机（高度 ≤500 的触屏设备，
+   iPhone 横屏 375-440 高）——横屏宽 667-932 > 640，靠高度+触屏条件把玻璃导航/
+   胶囊/safe-area 全套带过去；桌面（hover:hover）与 iPad（高 >500）不命中第二门 */
+@media screen and (max-width: 640px),
+       screen and (max-height: 500px) and (hover: none) and (pointer: coarse) {
+  /* 玻璃导航栏：内容从其下滚过；滚动后才浮现发丝分割线（滚动边缘融合，不画死线）。
+     color-mix 前先声明实底回退：不支持时退回 --bg 纯色（iOS <16.2 等） */
+  .navbar {
+    background: var(--bg);
+    background: color-mix(in srgb, var(--bg) 72%, transparent);
+    -webkit-backdrop-filter: blur(20px) saturate(180%);
+    backdrop-filter: blur(20px) saturate(180%);
+    border-bottom-color: transparent;
+    transition: transform .32s cubic-bezier(.32,.72,0,1), border-color .2s, background .2s;
+  }
+  html.nav-scrolled .navbar { border-bottom-color: var(--border-soft); }
+  /* 刘海/Home 条：viewport-fit=cover 后内容延伸进安全区，导航栏让出状态栏/刘海。
+     inset-top 仅在 standalone 黑透态非零；浏览器 Safari 态为 0（声明等于原值）。
+     nav-collapsed 由 mobile.js 滚动控制器写入（桌面 >640 无 CSS 消费） */
+  .navbar {
+    height: calc(var(--nav-h) + env(safe-area-inset-top));
+    padding-top: env(safe-area-inset-top);
+    padding-left: calc(14px + env(safe-area-inset-left));
+    padding-right: calc(14px + env(safe-area-inset-right));
+  }
+  /* 滚动收缩：下滑收起导航栏露内容、上滑回弹（kb-open 避让在触屏专属段）。
+     :focus-within 焦点回弹：收缩态导航仍可 Tab 聚焦，焦点进入时立即滑回
+     （WCAG 2.4.7——纯位移不改变 focusability，读屏/键盘用户不能丢位置） */
+  html.nav-collapsed .navbar { transform: translateY(-100%); }
+  html.nav-collapsed .navbar:focus-within { transform: none; }
+  /* 触控热区：导航链接/主题钮命中区垫到 ≥44px（视觉尺寸不变，padding 外扩） */
+  .navbar-right a { padding: 10px 4px; }
+  .theme-toggle { padding: 13px 8px; }   /* 18px 内容 + 26px padding = 44px */
+  /* toast 全宽贴边元素：刘海（横屏左右 inset）与 Home 条（底部 inset）都让位 */
+  #toast-stack {
+    left: calc(12px + env(safe-area-inset-left));
+    right: calc(12px + env(safe-area-inset-right));
+    bottom: calc(12px + env(safe-area-inset-bottom));
+  }
+  /* 页脚避让 Home 条 */
+  .site-footer { padding-bottom: calc(18px + env(safe-area-inset-bottom)); }
+  /* 锚点落点计入加高后的导航栏（safe-area-top） */
+  [id] { scroll-margin-top: calc(var(--nav-h) + env(safe-area-inset-top) + 16px); }
+  /* 精修浮钮提到胶囊(90)之上：选区落在视口末几行时不被胶囊盖住 */
+  .sel-polish-btn { z-index: 95; }
+
+  /* ── A3 工作台主操作：浮动玻璃胶囊 ──
+     同一 DOM（#btn-review）纯 CSS 定位，脱离卡内操作行悬浮底部居中；
+     其余操作钮留在卡内。批改进行中（spinner+批改中+odometer）胶囊即计时态。
+     ⚠️ 含块劫持：position:fixed 的含块会被任何带 transform 的祖先接管。contentReveal
+     的 fill:both 在 Chrome 上即使末帧 transform:none 也会填充出恒等矩阵（实验证实），
+     把胶囊定位劫持到卡片底部——此处把工作台卡片的填充改为 backwards：动画结束后无
+     填充值，transform 归 none、含块释放（结束后视觉=自然态，桌面不受本条影响）。 */
+  main[data-page-module*="essay"] #wb-draft-panel > .card { animation-fill-mode: backwards; }
+  /* 非 VT 浏览器的 page-in 入场同理（fill both 残留含块），结束后释放 #main */
+  #main.page-entering { animation-fill-mode: backwards; }
+  #btn-review {
+    position: fixed;
+    left: 50%;
+    bottom: calc(16px + env(safe-area-inset-bottom));
+    transform: translateX(-50%);
+    z-index: 90;                 /* 导航栏(100) / toast、弹窗(1000) 之下 */
+    /* padding/font-size 加 !important：essay.js 给按钮写了内联 style（桌面观感），
+       内联声明会压过本文件的普通规则 */
+    padding: 13px 24px !important;
+    border: none;
+    border-radius: 999px;
+    font-size: 15px !important;
+    background: var(--primary);
+    background: color-mix(in srgb, var(--primary) 88%, transparent);
+    -webkit-backdrop-filter: blur(16px) saturate(160%);
+    backdrop-filter: blur(16px) saturate(160%);
+    box-shadow: 0 8px 28px rgba(48,86,211,.35), inset 0 1px 0 rgba(255,255,255,.25);
+    /* 补 background-color 过渡：简写会覆盖 .btn 的颜色过渡，主题切换不瞬跳 */
+    transition: padding .32s cubic-bezier(.32,.72,0,1),
+                box-shadow .32s cubic-bezier(.32,.72,0,1),
+                background-color .2s,
+                transform .12s ease-out;
+    /* 入场：卡片揭幕动画（contentReveal .22s）进行中带 transform，会把 fixed 含块
+       劫持到卡片上——胶囊延迟 .22s（盖过揭幕全长）再淡入，衔接出现在正确位置。
+       每次 renderDraftPanel 重建按钮都会重播这段（切稿/编辑往返约 .44s 编排），
+       比让半透明胶囊挂在错误位置跳回更稳；非 VT 旧浏览器的 page-in（.3s）窗口
+       内仍有短暂 pop，属老设备可接受折中 */
+    animation: capsule-in .2s cubic-bezier(.2,.8,.2,1) .22s both;
+  }
+  @keyframes capsule-in {
+    /* 只有 from（隐式 to=底层计算值）：fill both 结束后不再锁 transform，
+       :active 按压反馈（scale .96）在动画结束后可正常生效 */
+    from { opacity: 0; transform: translateX(-50%) translateY(10px); }
+  }
+  [data-theme="dark"] #btn-review {
+    box-shadow: 0 8px 28px rgba(0,0,0,.55), inset 0 1px 0 rgba(255,255,255,.12);
+  }
+  #btn-review:active:not(:disabled) { transform: translateX(-50%) scale(.96); }
+  /* 词数缀：基础层（style.css）display:none，仅胶囊态展示；滚动收缩时直接隐藏
+     （max-width/margin 过渡属 layout 动画逐帧 reflow，瞬切最干净）。
+     不做透明度弱化：白字 .82 在 88% 主色胶囊上只有 ~3.6:1（12px 小文本需 4.5:1） */
+  #btn-review .rv-words {
+    display: inline-block;
+    white-space: nowrap;
+    font-size: 12px;
+    font-weight: 400;
+    margin-left: 7px;
+  }
+  html.nav-collapsed #btn-review {
+    padding: 11px 18px !important;
+    box-shadow: 0 4px 16px rgba(48,86,211,.3), inset 0 1px 0 rgba(255,255,255,.2);
+  }
+  /* 注意两段都必须落在 <html> 自身（data-theme 与 nav-collapsed 同在 html 上，
+     后代选择器永远不命中——2026-11-29 审计 P1-1 修正写法） */
+  html[data-theme="dark"].nav-collapsed #btn-review {
+    box-shadow: 0 4px 16px rgba(0,0,0,.45), inset 0 1px 0 rgba(255,255,255,.1);
+  }
+  html.nav-collapsed #btn-review .rv-words { display: none; }
+  /* 工作台页尾让位：结尾内容/页脚不被悬浮胶囊遮住（toast 也抬到胶囊上方，
+     否则「批改完成」toast 全宽盖住主 CTA 3 秒；#toast-stack 是 body 直挂的
+     main 后兄弟，~ 选择器只在工作台页生效） */
+  main[data-page-module*="essay"] .container { padding-bottom: calc(72px + env(safe-area-inset-bottom)); }
+  main[data-page-module*="essay"] ~ .site-footer { padding-bottom: calc(72px + env(safe-area-inset-bottom)); }
+  main[data-page-module*="essay"] ~ #toast-stack { bottom: calc(72px + env(safe-area-inset-bottom)); }
+
+  /* ── A5 首页新建表单渐进披露（mobile.js 用原生 details 包裹）──
+     标题收进 <summary> 内嵌真实 <h3>（读屏标题导航不丢区块），不再隐藏原 h3 */
+  .mobile-fold { margin-top: 2px; }
+  .mobile-fold summary {
+    cursor: pointer; list-style: none;
+    display: flex; align-items: center; gap: 8px;
+    padding: 8px 0 12px;
+  }
+  .mobile-fold summary h3 { margin: 0; font: inherit; font-weight: 600; font-size: 15px; }
+  .mobile-fold summary::-webkit-details-marker { display: none; }
+  .mobile-fold summary::before { content: '＋'; color: var(--primary); font-weight: 700; }
+  .mobile-fold[open] summary::before { content: '－'; }
+  .mobile-fold[open] summary { padding-bottom: 14px; }
+}
+
+/* ===== A4 键盘避让 + B4 安装引导 UI（触屏专属类/DOM，不设宽度门）=====
+   kb-open/kb-open-soft 与 --kb-offset 仅由 mobile.js 在触屏设备写入（iPad >640px
+   同样需要避让）；.install-entry / .pwa-ios-hint DOM 仅由 mobile.js 在触屏创建。
+   桌面无这些类与 DOM → 本段恒不生效，零回归。 */
+/* iOS 弹键盘不缩小 layout viewport：mobile.js（visualViewport）算出键盘高度写入
+   --kb-offset，弹窗整体上移 kb/2 + 高度收缩到键盘以上，聚焦输入不再被盖。
+   kb-open-soft（横屏：键盘占屏 >55%）只收导航、不动弹窗几何——横屏 85dvh-kb 会
+   把弹窗压成一条缝，此时弹窗自身 overflow 滚动 + iOS 视口平移兜底。
+   wbModal 的 max-height:85vh 是内联样式，必须 !important 才能覆盖。
+   dvh 不支持的老浏览器整条声明被丢弃 → 自动退回原布局（无害降级）。 */
+html.kb-open .navbar,
+html.kb-open-soft .navbar { transform: translateY(-100%); }
+html.kb-open .navbar:focus-within,
+html.kb-open-soft .navbar:focus-within { transform: none; }
+html.kb-open .modal { max-height: calc(85dvh - var(--kb-offset, 0px) - 16px) !important; }
+html.kb-open .modal-body { max-height: calc(72dvh - var(--kb-offset, 0px) - 32px); }
+html.kb-open .modal-overlay .modal { transform: translateY(calc(var(--kb-offset, 0px) / -2)); }
+
+/* Android/桌面 Chrome 安装入口（页脚；触屏才有 DOM；HIG 44px 热区） */
+.install-entry {
+  display: inline-flex; align-items: center; gap: 6px;
+  margin-left: 12px; min-height: 44px; padding: 8px 16px;
+  border: 1px solid var(--border); border-radius: 999px;
+  background: var(--bg); color: var(--text-soft);
+  font-family: var(--font); font-style: normal; font-size: 12px; font-weight: 500;
+  cursor: pointer;
+  transition: transform .1s ease-out;
+}
+.install-entry:active { transform: scale(.97); }
+/* iOS「添加到主屏幕」一次性提示：导航栏下方的玻璃胶囊——不放顶部状态栏位，
+   否则会整体盖住玻璃导航栏（z 900 > 100）让首访 15s 内导航不可点 */
+.pwa-ios-hint {
+  position: fixed; top: calc(var(--nav-h) + env(safe-area-inset-top) + 10px);
+  left: 50%; transform: translateX(-50%);
+  z-index: 900;   /* 高于导航栏、低于弹窗(1000) */
+  display: flex; align-items: center; gap: 10px;
+  max-width: calc(100vw - 24px);
+  padding: 10px 14px;
+  border-radius: 999px;
+  font-size: 12.5px; line-height: 1.5; color: var(--text);
+  background: var(--bg);
+  background: color-mix(in srgb, var(--bg) 80%, transparent);
+  -webkit-backdrop-filter: blur(20px) saturate(180%);
+  backdrop-filter: blur(20px) saturate(180%);
+  box-shadow: var(--shadow-lg), inset 0 1px 0 rgba(255,255,255,.3);
+  animation: pwa-hint-in .32s cubic-bezier(.32,.72,0,1);
+}
+[data-theme="dark"] .pwa-ios-hint {
+  box-shadow: var(--shadow-lg), inset 0 1px 0 rgba(255,255,255,.1);
+}
+@keyframes pwa-hint-in {
+  from { opacity: 0; transform: translateX(-50%) translateY(-12px); }
+}
+.pwa-hint-close {
+  flex: none; background: none; border: none; color: var(--text-light);
+  font-size: 16px; line-height: 1; padding: 4px 6px; cursor: pointer;
+}
+
+/* ===== A2 触屏兜底（不限宽度：平板同样吃到）=====
+   iOS：聚焦 font-size<16px 的输入框会强制放大页面且不自动回缩——16px 是免放大阈值。
+   !important 用于压过 essay.js / settings.html 的内联字号（12/13/15px）。
+   桌面触屏笔记本带鼠标 → hover:hover 不命中，桌面零影响。
+   -webkit-tap-highlight：点按闪灰块全站关闭（触屏才有意义）。 */
+@media (hover: none) and (pointer: coarse) {
+  * { -webkit-tap-highlight-color: transparent; }
+  input, textarea, select { font-size: 16px !important; }
+}

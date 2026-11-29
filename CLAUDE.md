@@ -60,11 +60,12 @@
 
 ```
 ├── wrangler.toml              # 端口 8788（避开阅读助手 8787）；D1: writing-assistant-db；
-│                              # assets.run_worker_first=true（静态资源必须过 Worker，否则安全头对 HTML 失效）
+│                              # assets.run_worker_first=数组（HTML/API 过 Worker 带安全头，其余子资源边缘直出免费）
 ├── migrations/0001_init.sql   # 全部业务表
 ├── scripts/
 │   ├── migrate.js             # 顺序执行 D1 迁移
-│   └── csp-hash.js            # 校验 public/*.html 内联脚本的 CSP sha256 是否与 Worker 常量一致
+│   ├── csp-hash.js            # 校验 public/*.html 内联脚本的 CSP sha256 是否与 Worker 常量一致
+│   └── make-icons.mjs         # PWA 图标切片（@napi-rs/canvas；换品牌图=覆盖 scripts/assets/icon-source.png 重跑并给图标 URL 加 ?v=）
 ├── src/
 │   ├── index.ts               # Hono 入口：安全头 → CORS/同源校验 → 路由 → ASSETS fallback
 │   ├── lib/swr.ts             # isolate 内存 TTL 缓存（billing overview 读缓存 + 写后 swrClearAll）
@@ -107,6 +108,9 @@
     │                          #   滚动数字 + 数据印章（前端丝滑化的数据底座）
     ├── js/swup.js             # 自研 SPA 路由（预取缓存 + 同文档 VT；SPA_PAGES: / index essay settings admin）
     ├── js/export.js           # 报告导出 DOCX/PDF（CDN 按需加载）
+    ├── js/mobile.js           # 手机端增强层（触屏门禁，滚动收缩除外：键盘避让/表单折叠/PWA 安装引导）
+    ├── manifest.json + icons/ # PWA 轻应用：manifest + 图标切片（源图在 scripts/assets/icon-source.png，换图重跑 make-icons.mjs）
+    ├── css/mobile.css         # 手机端适配层（≤640/横屏手机 玻璃导航/浮动批改胶囊/safe-area/16px 输入；桌面不应用）
     └── css/style.css          # 兄弟项目变量体系 + 靛蓝强调色 + 工作台组件样式
 ```
 
@@ -167,7 +171,7 @@
 
 ### 版本参数卫生
 
-静态文件内容变了 → **装载它的 URL/ import 说明符的 `?v=` 必须同步 bump**（否则回访浏览器的旧副本 import 旧 api.js URL → 同一模块双实例化 → sessionCache 分裂/游客 wg cookie 双发）。2026-11-27 起：api.js/index/settings/admin/auth/essay/swup/export/pdf-report/word-report = `20261127a`（管理后台 + 额度/车道动态化使这些模块全部改动）；style.css 未改动保持 `20261122b`，silk.js 保持 `20261121a`，theme.js 保持 `20261027c`。改 api.js 时必须全量 grep 它的 import 说明符（9 处）。
+静态文件内容变了 → **装载它的 URL/ import 说明符的 `?v=` 必须同步 bump**（否则回访浏览器的旧副本 import 旧 api.js URL → 同一模块双实例化 → sessionCache 分裂/游客 wg cookie 双发）。当前台账（2026-11-29）：api.js/index/settings/admin/auth/swup/export/pdf-report/word-report = `20261128b`；essay.js = `20261129e`（手机端胶囊词数缀/轮询回前台补拍）；style.css 与新增 mobile.css/mobile.js = `20261129a`（手机端适配层）；silk.js 保持 `20261121a`，theme.js 保持 `20261027c`。改 api.js 时必须全量 grep 它的 import 说明符（9 处）。
 
 ## 安全约定（改代码前必读）
 
@@ -176,7 +180,7 @@
 | 会话 | `authMiddleware`（必须登录）/ `userMiddleware`（登录或游客）；校验走 auth `/internal/validate`（binding `AUTH`）+ sha256(s) 60s isolate 缓存（≤1000 条，超限清空；valid:false 不缓存，封禁/登出生效延迟 ≤60s） | `/api/auth/me` **恒 200**（`logged_in` 区分），否则游客一进站就被弹登录；游客专属能力返回 **403 `code=login_required`**（前端弹登录引导，而非整页跳转）。**降级语义**：userMiddleware 无 `s` cookie 直接游客（不发调用）、`valid:false` → 游客、auth 网络/5xx/令牌错 → 按游客放行（fail-open 仅限本来允许游客的路由）；authMiddleware 任何 auth 异常 → **503 fail-closed** |
 | 游客身份 | cookie `wg`（HttpOnly/SameSite=Lax/90 天，https 才加 Secure） | 清 cookie 可重置次数 → 另有 IP 级内存兜底（`guest:ip:*`）；登录后静默接管 `guest:<id>` 名下的作文/稿件/批改/精修 |
 | 响应头 | `middleware/security.ts` 统一注入 CSP / X-Frame-Options / nosniff / Referrer-Policy / Permissions-Policy / HSTS | **CSP 内联脚本走 sha256，不用 `unsafe-inline`**；改 `public/*.html` 里的 `<script>` 后必须 `npm run csp:hash` 看新哈希并更新 `INLINE_SCRIPT_HASHES`，否则 `npm run csp:check`（CI 已接）会挂 |
-| 静态资源 | `[assets] run_worker_first = true` | 关掉的话静态文件由边缘直接返回、**绕过 Worker，安全头对 HTML 全部失效**（本地 `wrangler dev` 同样如此，别只看配置文件就以为生效） |
+| 静态资源 | `[assets] run_worker_first` 数组模式（2026-11-29 起） | HTML 与 API 仍先过 Worker（安全头挂 HTML 才有意义）；其余子资源（CSS/JS/图片/manifest）由边缘资产层直出——**不计入 Workers 请求额度**。新增根级 HTML 页面必须把无扩展名路径加进数组，否则资产层裸吐 HTML 零安全头（审计 P0） |
 | CORS | 白名单反射（自身源 + `FRONTEND_ORIGIN` 逗号列表） | `FRONTEND_ORIGIN="*"` 现在表示"仅同源"，不再反射任意 Origin；响应带 `Vary: Origin` |
 | CSRF | 非 GET 请求校验 Origin/Referer 同源 | 无 Origin 的请求（curl/服务端）放行，认证仍靠 Cookie |
 | 调试后门 | `GET /api/auth/dev-session` | 单门禁：`.dev.vars` 里 `ENABLE_DEV_SESSION=1` 即发测试 cookie `s=test-cookie-1`（HttpOnly+Secure；该值是否有效由会话校验端 auth dev / 本地 stub 判定）；生产永不配置该变量 → 恒 404。**不要用 Host 判断**：`wrangler dev` 会把请求 URL/Host 重写成 `routes` 里的生产域名 |

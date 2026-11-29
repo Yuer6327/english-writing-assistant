@@ -454,7 +454,11 @@ input[type="file"]::file-selector-button:hover {
 #main .container > .card:nth-child(n+4) { animation-delay: .12s; }
 @keyframes contentReveal {
   from { opacity: 0; transform: translateY(6px); }
-  to { opacity: 1; transform: translateY(0); }
+  /* to 用 transform:none（而非 translateY(0)）：fill:both 停在 translateY(0) 会给卡片
+     残留一个恒等 transform，把 position:fixed 后代的含块劫持到卡片上（手机端浮动
+     批改胶囊被定位到卡片底部而非视口）。none 与 translateY(0) 视觉等价、动画插值
+     行为一致（none 按 identity 插值），与 .issue-trow 的 rowIn 同款写法 */
+  to { opacity: 1; transform: none; }
 }
 
 /* ===== loading spinner ===== */
@@ -472,6 +476,8 @@ input[type="file"]::file-selector-button:hover {
 .btn-primary .spinner-sm { border-color: rgba(255,255,255,.35); border-top-color: #fff; }
 .btn-busy { cursor: progress; }
 .busy-time { font-size: 11px; font-weight: 500; opacity: .78; font-variant-numeric: tabular-nums; }
+/* 批改按钮的词数缀：仅手机端浮动胶囊展示（mobile.css），桌面隐藏不渲染 */
+.rv-words { display: none; }
 /* 批改计时滚轮数字（essay.js startElapsedCounter）：列内 0-9 纵向条带 translateY 滚动 */
 .elapsed-digits { display: inline-block; white-space: nowrap; }
 .elapsed-col { display: inline-block; height: 1em; line-height: 1; overflow: hidden; vertical-align: baseline; }
@@ -845,6 +851,7 @@ input[type="file"]::file-selector-button:hover {
   *::before,
   *::after {
     animation-duration: .001ms !important;
+    animation-delay: 0s !important;   /* delay 不清零会让 backwards 填充先隐形一个延迟窗（如手机端胶囊入场 .18s） */
     animation-iteration-count: 1 !important;
     transition-duration: .001ms !important;
     scroll-behavior: auto !important;
