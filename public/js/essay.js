@@ -342,13 +342,16 @@ async function resumePendingReview(essayId, gen) {
             }
           }
           const data = await api.getEssay(essayId);
-          if (gen !== generation) return;
+          if (gen !== generation) return;   // 全函数级退出（页面已切走）：跳出所有 marker
           errors = 0;
           const latest = (data.drafts.find(x => x.id === draftId)?.reviews || []).at(-1);
           if (latest && latest.id !== marker.previous_review_id) {
             // 防旧响应回灌：印章强制刷新等更晚发起的渲染可能已展示该结果
             const shownId = state?.drafts?.find(x => x.id === draftId)?.reviews?.at(-1)?.id ?? -1;
-            if (shownId >= latest.id) { localStorage.removeItem(key); return; }
+            // E2E 实测修复#3（2026-11-29）：本 marker 的结果已在页面上 → 清掉后
+            // 【continue 处理下一个 marker】，绝不 return（曾让 49 前面的旧 48 早退
+            // 吞掉整个函数、在飞的 49 无人恢复）；「渲染新结果」分支同理 continue。
+            if (shownId >= latest.id) { localStorage.removeItem(key); break; }
             state = data;
             renderedFp = fpData(data);
             silkPut(`essay:${essayId}`, stripHeavyImages(data)); // 新批改结果同步进快照缓存
@@ -356,7 +359,7 @@ async function resumePendingReview(essayId, gen) {
             renderHeader(); renderTopic(); renderTabs(); renderDraftPanel(); renderReview();
             toast('批改完成，结果已自动恢复', 'success');
             localStorage.removeItem(key);
-            return;
+            break;   // 本 marker 收口；外层 for 继续下一个 marker
           }
         } catch (err) {
           // 单轮失败只跳过本轮（网络抖动/瞬时 5xx），绝不终止恢复流程
