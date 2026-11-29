@@ -310,17 +310,17 @@ async function resumePendingReview(essayId, gen) {
   for (const key of keys) {
     let marker = null;
     try { marker = JSON.parse(localStorage.getItem(key)); } catch { /* ignore */ }
-    if (!marker || gen !== generation) { localStorage.removeItem(key); continue; }
+    if (!marker || gen !== generation) { try { localStorage.setItem('resume-trace', 'gen-mismatch remove ' + key); } catch {} localStorage.removeItem(key); continue; }
     // marker 记录发起页的 essayId：其它作文的在途批改【不删】，回到那页再恢复；
     // （旧版 marker 无 essayId，按当前页处理——只为兼容刷新前遗留的标记）
-    if (marker.essayId && marker.essayId !== essayId) continue;
+    if (marker.essayId && Number(marker.essayId) !== Number(essayId)) { continue; }
     const draftId = Number(key.split(':')[1]);
     const draft = state?.drafts?.find(d => d.id === draftId);
-    if (!draft) { localStorage.removeItem(key); continue; }
+    if (!draft) { try { localStorage.setItem('resume-trace', 'draft-missing remove ' + key); } catch {} localStorage.removeItem(key); continue; }
     const opKey = `review:${draftId}`;
-    if (pendingOps.has(opKey)) continue;
+    if (pendingOps.has(opKey)) { try { localStorage.setItem('resume-trace', 'opkey-held ' + opKey); } catch {} continue; }
     pendingOps.add(opKey);
-    activeDraftId = draftId;
+      activeDraftId = draftId;
     renderTabs(); renderDraftPanel(); renderReview();
     // E2E 实测修复（2026-11-29）：旧结构 try 包整个 for —— 任何一轮 getEssay/getReviewJob
     // 抛错（瞬时网络抖动即可）会命中 catch 并【终止整个 resume 函数】，注释「下一轮继续」
