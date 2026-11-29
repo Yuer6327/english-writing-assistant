@@ -217,9 +217,10 @@ html.kb-open .modal-overlay .modal { transform: translateY(calc(var(--kb-offset,
 .pwa-ios-hint {
   position: fixed; top: calc(var(--nav-h) + env(safe-area-inset-top) + 10px);
   left: 50%; transform: translateX(-50%);
+  width: max-content;   /* fixed+left:50% 的收缩适配只看右半屏——不锁 max-content 会被压成细条竖排 */
+  max-width: calc(100vw - 24px);
   z-index: 900;   /* 高于导航栏、低于弹窗(1000) */
   display: flex; align-items: center; gap: 10px;
-  max-width: calc(100vw - 24px);
   padding: 12px 16px;
   border-radius: 14px;
   font-size: 13px; line-height: 1.55; color: var(--text);
@@ -229,6 +230,18 @@ html.kb-open .modal-overlay .modal { transform: translateY(calc(var(--kb-offset,
   animation: pwa-hint-in .32s cubic-bezier(.32,.72,0,1);
 }
 [data-theme="dark"] .pwa-ios-hint { border-color: rgba(92,124,250,.45); }
+/* 横幅主按钮：click 内直接调 navigator.share 拉起系统共享面板（fuwari-cf 同款思路） */
+.pwa-hint-action {
+  flex: none;
+  display: inline-flex; align-items: center; gap: 5px;
+  border: none; border-radius: 10px;
+  background: var(--primary); color: #fff;
+  font: 600 13px/1 var(--font);
+  padding: 11px 14px;
+  cursor: pointer;
+  transition: transform .1s ease-out;
+}
+.pwa-hint-action:active { transform: scale(.97); }
 @keyframes pwa-hint-in {
   from { opacity: 0; transform: translateX(-50%) translateY(-12px); }
 }

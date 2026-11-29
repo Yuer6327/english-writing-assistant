@@ -212,8 +212,6 @@ if (!isStandalone && isTouch.matches && /iphone|ipad|ipod/i.test(navigator.userA
     hint.className = 'pwa-ios-hint';
     const text = document.createElement('span');
     text.setAttribute('role', 'status');   // live region 只包文案（close 按钮不被卷入播报）
-    // 静态文案，无用户数据，innerHTML 安全；iOS 中文 Safari 工具栏按钮实为「共享」（真机核对 2026-11-29）
-    text.innerHTML = '把小C装到主屏幕，像 App 一样用：点 <b>共享</b> → <b>添加到主屏幕</b>';
     const close = document.createElement('button');
     close.type = 'button';
     close.className = 'pwa-hint-close';
@@ -224,7 +222,43 @@ if (!isStandalone && isTouch.matches && /iphone|ipad|ipod/i.test(navigator.userA
       cleanup();
     };
     close.addEventListener('click', dismiss);
-    hint.append(text, close);
+    // Web Share API（参考 fuwari-cf ShareButton）：点按钮直接拉起系统共享面板，
+    // 面板里选「添加到主屏幕」即可——省掉「找共享按钮 → 查看更多」的摸索。
+    // 需用户手势内调用（此处即 click）；iOS Safari 12.2+ 支持；不可用时回落纯文案指引
+    const canSystemShare = typeof navigator.share === 'function'
+      && (!navigator.canShare || navigator.canShare({
+        title: '小C-英语写作助手',
+        url: location.origin + '/',
+      }));
+    if (canSystemShare) {
+      text.innerHTML = '把小C装到主屏幕，像 App 一样用：在共享面板里选「添加到主屏幕」';
+      const action = document.createElement('button');
+      action.type = 'button';
+      action.className = 'pwa-hint-action';
+      const emoji = document.createElement('span');
+      emoji.setAttribute('aria-hidden', 'true');
+      emoji.textContent = '📲';
+      action.append(emoji, '添加到主屏幕');
+      action.addEventListener('click', async () => {
+        try {
+          await navigator.share({
+            title: '小C-英语写作助手',
+            text: '把小C装到主屏幕，像 App 一样用',
+            url: location.origin + '/',
+          });
+          // 面板完成（无论是否真的添加）→ 提示已尽责，落盘关闭
+          localStorage.setItem('pwa-ios-hint-dismissed', '1');
+          cleanup();
+        } catch (err) {
+          // AbortError = 用户取消面板：横幅保留；其他失败（环境异常）：同样保留走手动路径
+        }
+      });
+      hint.append(text, action, close);
+    } else {
+      // 无系统共享 API 的环境：纯文案指引（真机流程：共享 → 查看更多 → 添加到主屏幕）
+      text.innerHTML = '像 App 一样用小C：点 <b>共享</b> → <b>查看更多</b> → <b>添加到主屏幕</b>';
+      hint.append(text, close);
+    }
     // 生命周期收尾：提示挂 body（fixed），swup 切页不会摘它——切到工作台会盖住
     // 会话横幅/登录 CTA（审计 R3-P2-1），开始滚动也会长期遮挡正文条带，
     // 因此「切页即收、滚动即收」；25s 兜底自动收起
