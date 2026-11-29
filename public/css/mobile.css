@@ -246,8 +246,30 @@ html.kb-open .modal-overlay .modal { transform: translateY(calc(var(--kb-offset,
   from { opacity: 0; transform: translateX(-50%) translateY(-12px); }
 }
 .pwa-hint-close {
-  flex: none; background: none; border: none; color: var(--text-light);
-  font-size: 16px; line-height: 1; padding: 4px 6px; cursor: pointer;
+  flex: none; width: 34px; height: 34px;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: none; border: none; color: var(--text-soft);
+  font-size: 20px; line-height: 1;
+  border-radius: 8px; cursor: pointer;
+}
+/* 横幅出现时的全屏模糊遮罩：突出横幅内容。视觉层 pointer-events:none 不挡
+   交互——滚动穿透保持「滚动即收」生命周期；低透明度偏好下去模糊只留暗化 */
+.pwa-hint-backdrop {
+  position: fixed; inset: 0;
+  z-index: 880;   /* 横幅(900)之下、导航栏(100)之上 */
+  background: rgba(0,0,0,.18);
+  -webkit-backdrop-filter: blur(6px);
+  backdrop-filter: blur(6px);
+  pointer-events: none;
+  animation: pwa-backdrop-in .25s ease-out both;
+}
+@keyframes pwa-backdrop-in { from { opacity: 0; } }
+@media (prefers-reduced-transparency: reduce) {
+  .pwa-hint-backdrop {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    background: rgba(0,0,0,.26);
+  }
 }
 
 /* ===== A2 触屏兜底（不限宽度：平板同样吃到）=====

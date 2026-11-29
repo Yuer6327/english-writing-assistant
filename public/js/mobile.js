@@ -210,8 +210,13 @@ if (!isStandalone && isTouch.matches && /iphone|ipad|ipod/i.test(navigator.userA
     localStorage.setItem('pwa-ios-hint-count', String(+(localStorage.getItem('pwa-ios-hint-count') || 0) + 1));
     const hint = document.createElement('div');
     hint.className = 'pwa-ios-hint';
+    // 模糊遮罩：突出横幅内容；视觉层 pointer-events:none 不挡交互（滚动即收等生命周期不受影响）
+    const backdrop = document.createElement('div');
+    backdrop.className = 'pwa-hint-backdrop';
     const text = document.createElement('span');
     text.setAttribute('role', 'status');   // live region 只包文案（close 按钮不被卷入播报）
+    // 文案定稿（真机反馈 2026-11-29）：安装路径一步到位
+    text.innerHTML = '把小C安装到桌面：「共享」→「查看更多」→「添加到主屏幕」';
     const close = document.createElement('button');
     close.type = 'button';
     close.className = 'pwa-hint-close';
@@ -223,22 +228,17 @@ if (!isStandalone && isTouch.matches && /iphone|ipad|ipod/i.test(navigator.userA
     };
     close.addEventListener('click', dismiss);
     // Web Share API（参考 fuwari-cf ShareButton）：点按钮直接拉起系统共享面板，
-    // 面板里选「添加到主屏幕」即可——省掉「找共享按钮 → 查看更多」的摸索。
-    // 需用户手势内调用（此处即 click）；iOS Safari 12.2+ 支持；不可用时回落纯文案指引
+    // 面板里选「添加到主屏幕」即可。需用户手势内调用（此处即 click）；iOS Safari 12.2+ 支持
     const canSystemShare = typeof navigator.share === 'function'
       && (!navigator.canShare || navigator.canShare({
         title: '小C-英语写作助手',
         url: location.origin + '/',
       }));
     if (canSystemShare) {
-      text.innerHTML = '把小C装到主屏幕，像 App 一样用：在共享面板里选「添加到主屏幕」';
       const action = document.createElement('button');
       action.type = 'button';
       action.className = 'pwa-hint-action';
-      const emoji = document.createElement('span');
-      emoji.setAttribute('aria-hidden', 'true');
-      emoji.textContent = '📲';
-      action.append(emoji, '添加到主屏幕');
+      action.textContent = '打开共享面板';
       action.addEventListener('click', async () => {
         try {
           await navigator.share({
@@ -255,8 +255,6 @@ if (!isStandalone && isTouch.matches && /iphone|ipad|ipod/i.test(navigator.userA
       });
       hint.append(text, action, close);
     } else {
-      // 无系统共享 API 的环境：纯文案指引（真机流程：共享 → 查看更多 → 添加到主屏幕）
-      text.innerHTML = '像 App 一样用小C：点 <b>共享</b> → <b>查看更多</b> → <b>添加到主屏幕</b>';
       hint.append(text, close);
     }
     // 生命周期收尾：提示挂 body（fixed），swup 切页不会摘它——切到工作台会盖住
@@ -265,24 +263,20 @@ if (!isStandalone && isTouch.matches && /iphone|ipad|ipod/i.test(navigator.userA
     const navMo = new MutationObserver(() => {
       if (!/^\/(index\.html)?$/.test(location.pathname)) cleanup();
     });
-    let scrollCleanupDone = false;
     const onScrollAway = () => {
       if (window.scrollY > 40) cleanup();
     };
     let autoTimer = null;
     function cleanup() {
-      if (!hint.isConnected) return;
       hint.remove();
+      backdrop.remove();
       navMo.disconnect();
-      if (!scrollCleanupDone) {
-        document.removeEventListener('scroll', onScrollAway, { capture: true });
-        scrollCleanupDone = true;
-      }
+      document.removeEventListener('scroll', onScrollAway, { capture: true });
       clearTimeout(autoTimer);
     }
     navMo.observe(document.getElementById('main') || document.body, { attributes: true, attributeFilter: ['data-page-module'] });
     document.addEventListener('scroll', onScrollAway, { passive: true, capture: true });
-    document.body.appendChild(hint);
+    document.body.append(backdrop, hint);
     autoTimer = setTimeout(cleanup, 25000);   // 读文案→分享→找条目的动作链需要时间
   }, 900);
 }
