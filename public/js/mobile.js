@@ -212,8 +212,8 @@ if (!isStandalone && isTouch.matches && /iphone|ipad|ipod/i.test(navigator.userA
     hint.className = 'pwa-ios-hint';
     const text = document.createElement('span');
     text.setAttribute('role', 'status');   // live region 只包文案（close 按钮不被卷入播报）
-    // 静态文案，无用户数据，innerHTML 安全；iOS 26 分享菜单条目位置待真机核对措辞
-    text.innerHTML = '把小C装到主屏幕，像 App 一样用：点 <b>分享</b> → <b>添加到主屏幕</b>';
+    // 静态文案，无用户数据，innerHTML 安全；iOS 中文 Safari 工具栏按钮实为「共享」（真机核对 2026-11-29）
+    text.innerHTML = '把小C装到主屏幕，像 App 一样用：点 <b>共享</b> → <b>添加到主屏幕</b>';
     const close = document.createElement('button');
     close.type = 'button';
     close.className = 'pwa-hint-close';

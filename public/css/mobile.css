@@ -77,12 +77,14 @@
   /* 触控热区：导航链接/主题钮命中区垫到 ≥44px（视觉尺寸不变，padding 外扩） */
   .navbar-right a { padding: 10px 4px; }
   .theme-toggle { padding: 13px 8px; }   /* 18px 内容 + 26px padding = 44px */
-  /* toast 全宽贴边元素：刘海（横屏左右 inset）与 Home 条（底部 inset）都让位 */
+  /* toast 全宽贴边元素：刘海（横屏左右 inset）与 Home 条（底部 inset）都让位；
+     提醒条统一为醒目圆角矩形（同横幅语言的 14px 圆角，替代默认 6px 观感） */
   #toast-stack {
     left: calc(12px + env(safe-area-inset-left));
     right: calc(12px + env(safe-area-inset-right));
     bottom: calc(12px + env(safe-area-inset-bottom));
   }
+  .toast { border-radius: 14px; padding: 13px 16px; }
   /* 页脚避让 Home 条 */
   .site-footer { padding-bottom: calc(18px + env(safe-area-inset-bottom)); }
   /* 锚点落点计入加高后的导航栏（safe-area-top） */
@@ -201,35 +203,32 @@ html.kb-open .modal-overlay .modal { transform: translateY(calc(var(--kb-offset,
 /* Android/桌面 Chrome 安装入口（页脚；触屏才有 DOM；HIG 44px 热区） */
 .install-entry {
   display: inline-flex; align-items: center; gap: 6px;
-  margin-left: 12px; min-height: 44px; padding: 8px 16px;
-  border: 1px solid var(--border); border-radius: 999px;
-  background: var(--bg); color: var(--text-soft);
+  margin-left: 12px; min-height: 44px; padding: 8px 14px;
+  border: 1px solid var(--border); border-radius: 10px;
+  background: var(--bg-soft); color: var(--text-soft);
   font-family: var(--font); font-style: normal; font-size: 12px; font-weight: 500;
   cursor: pointer;
   transition: transform .1s ease-out;
 }
 .install-entry:active { transform: scale(.97); }
-/* iOS「添加到主屏幕」一次性提示：导航栏下方的玻璃胶囊——不放顶部状态栏位，
-   否则会整体盖住玻璃导航栏（z 900 > 100）让首访 15s 内导航不可点 */
+/* iOS「添加到主屏幕」提示：导航栏下方的醒目圆角横幅——复用站内横幅语言
+   （primary-soft 底 + 主色描边，同会话横幅游客款），不做玻璃胶囊
+   （2026-11-29 用户反馈：玻璃胶囊观感差，要显眼、和谐的圆角矩形） */
 .pwa-ios-hint {
   position: fixed; top: calc(var(--nav-h) + env(safe-area-inset-top) + 10px);
   left: 50%; transform: translateX(-50%);
   z-index: 900;   /* 高于导航栏、低于弹窗(1000) */
   display: flex; align-items: center; gap: 10px;
   max-width: calc(100vw - 24px);
-  padding: 10px 14px;
-  border-radius: 999px;
-  font-size: 12.5px; line-height: 1.5; color: var(--text);
-  background: var(--bg);
-  background: color-mix(in srgb, var(--bg) 80%, transparent);
-  -webkit-backdrop-filter: blur(20px) saturate(180%);
-  backdrop-filter: blur(20px) saturate(180%);
-  box-shadow: var(--shadow-lg), inset 0 1px 0 rgba(255,255,255,.3);
+  padding: 12px 16px;
+  border-radius: 14px;
+  font-size: 13px; line-height: 1.55; color: var(--text);
+  background: var(--primary-soft);
+  border: 1px solid rgba(48,86,211,.4);
+  box-shadow: var(--shadow-lg);
   animation: pwa-hint-in .32s cubic-bezier(.32,.72,0,1);
 }
-[data-theme="dark"] .pwa-ios-hint {
-  box-shadow: var(--shadow-lg), inset 0 1px 0 rgba(255,255,255,.1);
-}
+[data-theme="dark"] .pwa-ios-hint { border-color: rgba(92,124,250,.45); }
 @keyframes pwa-hint-in {
   from { opacity: 0; transform: translateX(-50%) translateY(-12px); }
 }

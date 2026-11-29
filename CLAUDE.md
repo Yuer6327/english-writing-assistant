@@ -171,7 +171,7 @@
 
 ### 版本参数卫生
 
-静态文件内容变了 → **装载它的 URL/ import 说明符的 `?v=` 必须同步 bump**（否则回访浏览器的旧副本 import 旧 api.js URL → 同一模块双实例化 → sessionCache 分裂/游客 wg cookie 双发）。当前台账（2026-11-29）：api.js/index/settings/admin/auth/swup/export/pdf-report/word-report = `20261128b`；essay.js = `20261129e`（手机端胶囊词数缀/轮询回前台补拍）；style.css 与新增 mobile.css/mobile.js = `20261129a`（手机端适配层）；silk.js 保持 `20261121a`，theme.js 保持 `20261027c`。改 api.js 时必须全量 grep 它的 import 说明符（9 处）。
+静态文件内容变了 → **装载它的 URL/ import 说明符的 `?v=` 必须同步 bump**（否则回访浏览器的旧副本 import 旧 api.js URL → 同一模块双实例化 → sessionCache 分裂/游客 wg cookie 双发）。当前台账（2026-11-29）：api.js/index/settings/admin/auth/swup/export/pdf-report/word-report = `20261128b`；essay.js = `20261129e`（手机端胶囊词数缀/轮询回前台补拍）；style.css = `20261129a`（手机端适配基础改动）；mobile.css/mobile.js = `20261129b`（提示横幅圆角矩形化+「共享」文案）；silk.js 保持 `20261121a`，theme.js 保持 `20261027c`。改 api.js 时必须全量 grep 它的 import 说明符（9 处）。
 
 ## 安全约定（改代码前必读）
 
