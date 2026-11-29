@@ -875,10 +875,11 @@ async function runReview(e) {
       if (submit.status === 429 && res.code === 'concurrent_limit' && res.active_job_id) {
         const waited = res.active_started_at ? Math.round((Date.now() - res.active_started_at) / 1000) : 0;
         toast(`已有批改任务进行中（已 ${waited}s），完成后自动展示`, 'info');
-        const r2 = await pollReviewJob(res.active_job_id, gen, (ms) => {
-          const t = btn.querySelector('.busy-time');
-          if (t) t.textContent = Math.round(ms / 1000) + 's · 等待此前的批改完成';
-        });
+        // 429 订阅的在飞任务可能属于其它 lane，这里按当前提交的 lane 取节奏档（近似）
+        const counter = startElapsedCounter(btn, '等待此前的批改完成');
+        let r2;
+        try { r2 = await pollReviewJob(res.active_job_id, gen, counter, lane); }
+        finally { counter.stop(); }
         if (gen !== generation) return;
         // 该 job 可能属于另一稿/另一篇：按 job 自己的归属落地（审计 R1-B 🟡-3）
         await finishReview(r2.body, gen, r2.draftId ?? d.id, r2.essayId ?? essayId, lane, { doneToast: '此前发起的批改已完成' });
@@ -897,10 +898,10 @@ async function runReview(e) {
     localStorage.setItem(markerKey, JSON.stringify({
       started_at: Date.now(), previous_review_id: latestReview(d)?.id ?? null, essayId, job_id: submit.body.job_id,
     }));
-    const r = await pollReviewJob(submit.body.job_id, gen, (ms) => {
-      const t = btn.querySelector('.busy-time');
-      if (t) t.textContent = Math.round(ms / 1000) + 's · 可离开，结果会自动保存';
-    });
+    const counter = startElapsedCounter(btn, '可离开，结果会自动保存');
+    let r;
+    try { r = await pollReviewJob(submit.body.job_id, gen, counter, lane); }
+    finally { counter.stop(); }
     if (gen !== generation) return;
     await finishReview(r.body, gen, d.id, essayId, lane, {});
   } catch (err) {
@@ -916,16 +917,93 @@ async function runReview(e) {
   }
 }
 
+// ── 轮询节奏（2026-11-29 与批改链耗时结构对齐，省免费档请求额度）──
+// 链路：workflow 拉起+prepare(~2-8s) → 4 辅助低思考(~10-25s) → 采样首样+2 并行(~15-40s)
+//  → 主调用（free/longcat=flash 快思考 ~30-90s；其余=官方 DeepSeek 长思考 ~60-240s，预算 600s）
+//  → persist(~2s)。测试实例挂钟均值 ~71s（free 车道，2026-11-28/29）。
+// 节奏原则：前 15s 恒 3s（快速失败尽快可见）；完成概率低的阶段放宽；主调用完成窗口收紧；长尾再放宽。
+// [untilMs, intervalMs] 升序：elapsedMs < untilMs 时用 intervalMs。
+const POLL_SCHEDULES = {
+  fast: [[15000, 3000], [45000, 10000], [Infinity, 4000]],
+  slow: [[15000, 3000], [60000, 10000], [150000, 5000], [Infinity, 8000]],
+};
+
+function pollDelayMs(schedule, elapsedMs) {
+  for (const [until, delay] of schedule) if (elapsedMs < until) return delay;
+  return 8000;
+}
+
+/** 按钮上的批改计时器：本地 1s ticker 驱动，与轮询解耦（2026-11-29）。
+ *  数字滚轮式更新（odometer）；每轮轮询用服务端 elapsed_ms 校正——偏差 ≥1s 时平移本地
+ *  基线，数字滚动跟随而非瞬间替换。prefers-reduced-motion 时退化为直接替换。
+ *  stop 后引用仍可安全调用（no-op）。 */
+function startElapsedCounter(btn, suffix) {
+  const root = btn.querySelector('.busy-time');
+  if (!root) return { correct() {}, stop() {} };
+  const reduced = reducedMotion.matches;   // 复用模块顶部实例（essay.js:21）
+  root.textContent = '';
+  const digitsBox = document.createElement('span');
+  digitsBox.className = 'elapsed-digits';
+  digitsBox.setAttribute('aria-hidden', 'true');
+  root.appendChild(digitsBox);
+  root.appendChild(document.createTextNode(`s · ${suffix}`));   // 数字带单位 s（旧文案形态 45s · …）
+  let base = Date.now();   // 显示秒数 = (Date.now() - base) / 1000
+  let shown = 0;
+  let stopped = false;
+  const cols = [];         // 与 strip 元素一一对应，左起高位
+  const mkCol = () => {
+    const col = document.createElement('span');
+    col.className = 'elapsed-col';
+    const strip = document.createElement('span');
+    strip.className = 'elapsed-strip' + (reduced ? ' is-still' : '');
+    for (let d = 0; d <= 9; d++) {
+      const s = document.createElement('span');
+      s.textContent = d;
+      strip.appendChild(s);
+    }
+    col.appendChild(strip);
+    digitsBox.insertBefore(col, digitsBox.firstChild);
+    return strip;
+  };
+  const render = (sec) => {
+    const str = String(sec);
+    while (cols.length < str.length) cols.unshift(mkCol());
+    while (cols.length > str.length) { digitsBox.firstChild.remove(); cols.shift(); }
+    for (let i = 0; i < str.length; i++) {
+      cols[i].style.transform = `translateY(-${str.charCodeAt(i) - 48}em)`;
+    }
+    shown = sec;
+  };
+  render(0);
+  const tick = setInterval(() => {
+    const sec = Math.max(0, Math.floor((Date.now() - base) / 1000));
+    if (sec !== shown) render(sec);
+  }, 1000);
+  return {
+    correct(serverMs) {
+      if (stopped) return;
+      if (typeof serverMs !== 'number' || !(serverMs >= 0)) return;   // 字段缺失/坏值：不碰基线
+      if (Math.abs(Math.floor(serverMs / 1000) - Math.floor((Date.now() - base) / 1000)) < 1) return;
+      base = Date.now() - serverMs;
+      const sec = Math.max(0, Math.floor((Date.now() - base) / 1000));
+      if (sec !== shown) render(sec);
+    },
+    stop() { stopped = true; clearInterval(tick); },
+  };
+}
+
 /** 轮询批改任务直到 complete/failed（P2）。返回 {body, draftId, essayId}（body 与旧 200
  *  envelope.body 同形状；draft/essay 归属供 429 订阅路径落到正确稿上）。failed → 抛出带
  *  code 的错误（与旧非 2xx envelope 同语义）。网络抖动跳过该轮继续；总时长封顶 22min
  *  （服务端懒清扫 20min + cron 余量——持久 5xx 时不再无限轮询，审计 R1-B 🟠-3）。
- *  gen 变化（切页）时抛错，由调用方的 gen 守卫静默退出。 */
-async function pollReviewJob(jobId, gen, onElapsed) {
+ *  gen 变化（切页）时抛错，由调用方的 gen 守卫静默退出。
+ *  轮询间隔按 lane 取档（POLL_SCHEDULES）；counter 为 startElapsedCounter 句柄（可空）。 */
+async function pollReviewJob(jobId, gen, counter, lane) {
   const startedAt = Date.now();
+  const schedule = POLL_SCHEDULES[lane === 'free' || lane === 'longcat' ? 'fast' : 'slow'];
   const POLL_CAP_MS = 22 * 60 * 1000;
   for (;;) {
-    await sleep(3000);
+    await sleep(pollDelayMs(schedule, Date.now() - startedAt));
     if (gen !== generation) throw new Error('页面已切换');
     if (Date.now() - startedAt > POLL_CAP_MS) {
       const err = new Error('批改等待超时，请稍后刷新页面查看结果（后台可能仍在执行）');
@@ -937,7 +1015,7 @@ async function pollReviewJob(jobId, gen, onElapsed) {
       data = await api.getReviewJob(jobId);
     } catch { continue; }   // 网络抖动：跳过本轮继续轮询（有上方时长封顶兜底）
     if (gen !== generation) throw new Error('页面已切换');
-    if (onElapsed) { try { onElapsed(data.elapsed_ms ?? 0); } catch { /* 回调异常不阻断轮询 */ } }
+    if (counter) { try { counter.correct(data.elapsed_ms); } catch { /* 计数器异常不阻断轮询 */ } }   // 不 ?? 0：字段缺失时靠 correct 守卫，勿把计时器打回 0
     if (data.status === 'complete') return { body: data.body ?? {}, draftId: data.draft_id, essayId: data.essay_id };
     if (data.status === 'failed') {
       const e = data.error || {};
