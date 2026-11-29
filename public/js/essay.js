@@ -302,8 +302,10 @@ export async function init() {
 
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
-/** 页面刷新后恢复在途批改：每 3s 拉一次详情，出现新结果即渲染 */
+/** 页面刷新后恢复在途批改：每 3s 拉一次详情，出现新结果即渲染。
+ *  单轮网络失败不终止恢复（容错在循环内，见下方修复注释）；连续 10 轮失败收口。 */
 async function resumePendingReview(essayId, gen) {
+  let errors = 0;   // 连续失败计数（成功清零）
   const keys = Object.keys(localStorage).filter(k => k.startsWith('pending-review:'));
   for (const key of keys) {
     let marker = null;
@@ -320,41 +322,49 @@ async function resumePendingReview(essayId, gen) {
     pendingOps.add(opKey);
     activeDraftId = draftId;
     renderTabs(); renderDraftPanel(); renderReview();
+    // E2E 实测修复（2026-11-29）：旧结构 try 包整个 for —— 任何一轮 getEssay/getReviewJob
+    // 抛错（瞬时网络抖动即可）会命中 catch 并【终止整个 resume 函数】，注释「下一轮继续」
+    // 与实现不符（生产复现：单次 fetch 失败 → 恢复轮询一轮即死、marker 永存、结果靠用户
+    // 手动刷新才可见）。修复：容错挪进 for（每轮独立），轮间退避防抖动风暴。
     try {
       // 3s × 200 = 10min：覆盖拉高后的批改链最坏时长（主调用预算 budgetMs=600s，2026-11-28）
       for (let i = 0; i < 200; i++) {
-        await sleep(3000);
+        await sleep(i === 0 ? 3000 : (errors > 0 ? 6000 : 3000));   // 有过失败：放慢一档
         if (gen !== generation) return;
-        // 任务终态收敛（审计 R1-B 🟡-4）：失败/被清扫的批改永远等不到新 review 行——
-        // 每 10 轮（30s）查一次任务状态，终态即清 marker 收口，不空转满 10 分钟
-        if (marker.job_id && i % 10 === 9) {
-          try {
+        try {
+          // 任务终态收敛（审计 R1-B 🟡-4）：失败/被清扫的批改永远等不到新 review 行——
+          // 每 10 轮（30s）查一次任务状态，终态即清 marker 收口，不空转满 10 分钟
+          if (marker.job_id && i % 10 === 9) {
             const j = await api.getReviewJob(marker.job_id);
             if (j.status === 'failed' || j.status === 'canceled') {
               localStorage.removeItem(key);
               break;
             }
-          } catch { /* 查询失败不阻断恢复流程 */ }
-        }
-        const data = await api.getEssay(essayId);
-        if (gen !== generation) return;
-        const latest = (data.drafts.find(x => x.id === draftId)?.reviews || []).at(-1);
-        if (latest && latest.id !== marker.previous_review_id) {
-          // 防旧响应回灌：印章强制刷新等更晚发起的渲染可能已展示该结果
-          const shownId = state?.drafts?.find(x => x.id === draftId)?.reviews?.at(-1)?.id ?? -1;
-          if (shownId >= latest.id) { localStorage.removeItem(key); return; }
-          state = data;
-          renderedFp = fpData(data);
-          silkPut(`essay:${essayId}`, stripHeavyImages(data)); // 新批改结果同步进快照缓存
-          activeDraftId = draftId;
-          renderHeader(); renderTopic(); renderTabs(); renderDraftPanel(); renderReview();
-          toast('批改完成，结果已自动恢复', 'success');
-          localStorage.removeItem(key);
-          return;
+          }
+          const data = await api.getEssay(essayId);
+          if (gen !== generation) return;
+          errors = 0;
+          const latest = (data.drafts.find(x => x.id === draftId)?.reviews || []).at(-1);
+          if (latest && latest.id !== marker.previous_review_id) {
+            // 防旧响应回灌：印章强制刷新等更晚发起的渲染可能已展示该结果
+            const shownId = state?.drafts?.find(x => x.id === draftId)?.reviews?.at(-1)?.id ?? -1;
+            if (shownId >= latest.id) { localStorage.removeItem(key); return; }
+            state = data;
+            renderedFp = fpData(data);
+            silkPut(`essay:${essayId}`, stripHeavyImages(data)); // 新批改结果同步进快照缓存
+            activeDraftId = draftId;
+            renderHeader(); renderTopic(); renderTabs(); renderDraftPanel(); renderReview();
+            toast('批改完成，结果已自动恢复', 'success');
+            localStorage.removeItem(key);
+            return;
+          }
+        } catch (err) {
+          // 单轮失败只跳过本轮（网络抖动/瞬时 5xx），绝不终止恢复流程
+          errors++;
+          if (errors >= 10) { localStorage.removeItem(key); break; }   // 持续故障：收口防空转
         }
       }
-    } catch { /* 下一轮继续 */ }
-    finally {
+    } finally {
       pendingOps.delete(opKey);
       if (gen === generation && activeDraftId === draftId) renderDraftPanel();
     }
