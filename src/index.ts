@@ -3,7 +3,6 @@
 // ============================================================
 
 import { Hono } from 'hono';
-import { logger } from 'hono/logger';
 import { trimTrailingSlash } from 'hono/trailing-slash';
 import type { Env, Vars } from './types';
 import { corsMiddleware, sameOriginGuard, withSecurityHeaders } from './middleware/security';
@@ -20,7 +19,9 @@ const app = new Hono<{ Bindings: Env; Variables: Vars }>();
 
 // ── 中间件（顺序即嵌套层级：安全头最外层，保证任何分支的响应都被覆盖）──
 app.use('*', withSecurityHeaders);
-app.use('/api/*', logger());
+// hono access logger 已移除（2026-11-29 降日志量）：成功请求不再各打 2 行（Workers Logs
+// 200k events/日免费额度）；异常仍走 console.error/console.warn 全量保留，invocation_logs
+// 继续记录每次调用的 outcome（含 exceededCpu/失败标记）。
 app.use('*', trimTrailingSlash());
 
 // ── CORS（白名单）+ 写操作同源校验：只作用于 API ──

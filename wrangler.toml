@@ -12,14 +12,22 @@ routes = [
 ]
 
 # ── 静态前端资源（Workers Assets）──
-# run_worker_first：静态资源默认由边缘直接返回、绕过 Worker，
-# 这样安全响应头（CSP / X-Frame-Options 等）与同源校验对 HTML 完全失效。
-# 置 true 让所有请求先过 Worker（再由 ASSETS.fetch 回源静态文件），
-# 保证 HTML/CSS/JS 与 API 共享同一套安全头。
+# run_worker_first（2026-11-29 数组化）：HTML 与 API 仍强制先过 Worker——文档级安全头
+# （CSP / X-Frame-Options DENY / nosniff / HSTS，security.ts BASE_HEADERS）挂在 HTML 上
+# 才有防护意义；其余静态子资源（JS/CSS/图片/字体）由边缘资产层直接返回——
+# 请求免费无限、不再计入 Workers 100k/日，也不再吃每请求 CPU
+# （原 true 把首页每次加载 10-30 个子资源请求全变成计费 Worker 请求）。
+# 子资源不再带安全头属可接受损失：文档级头对子资源无防护意义，HSTS/CSP 均由 HTML 覆盖。
 [assets]
 directory = "./public"
 binding = "ASSETS"
-run_worker_first = true
+# ⚠️ 无扩展名路径必须逐个列出：html_handling=auto-trailing-slash 会把 /login.html 307 到
+# 规范路径 /login，而 /login 不匹配 "/*.html"——漏掉就是资产层裸吐 HTML（2026-11-29 审计
+# P0：/login /admin 等 5 页零安全头=可被 iframe 的点击劫持面）。**新增根级 HTML 页面时
+# 必须同步把无扩展名路径加进本数组**。/index 仅 307 也带上（307 同样带安全头，无害）。
+# "/*/" 与 "/*/index"：尾斜杠 /login/ 与深路径 /login/index 形态同样 307 裸发（第二轮审计
+# P2，dev 实测修复验证）——glob 的 * 为深匹配，不会误伤 /css /js 直出。
+run_worker_first = ["/", "/*.html", "/api/*", "/api", "/index", "/essay", "/login", "/register", "/settings", "/admin", "/*/", "/*/index"]
 
 # ── D1 数据库绑定 ──
 [[d1_databases]]
@@ -39,6 +47,9 @@ port = 8788
 # 空闲计时器按时间节流重挂（见 STREAM_IDLE_REARM_MS）。
 
 # ── 可观测性（Workers Observability，各部署保持一致）──
+# 2026-11-29 降日志量：采样率保持 1（head sampling 是入口级，调低会把报错日志一起丢）
+# + invocation_logs 保留（outcome/exceededCpu 观测源）+ 报错 console.error 全保留；
+# 削减的是「条数」：traces 关闭 + hono access logger 移除（见 src/index.ts）。
 [observability]
 enabled = true
 head_sampling_rate = 1
@@ -50,9 +61,7 @@ persist = true
 invocation_logs = true
 
 [observability.traces]
-enabled = true
-persist = true
-head_sampling_rate = 1
+enabled = false
 
 # ── 环境变量（非敏感，敏感的用 wrangler secret put）──
 # FRONTEND_ORIGIN：允许携带 Cookie 跨域访问 API 的来源白名单（逗号分隔）。

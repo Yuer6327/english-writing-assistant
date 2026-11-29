@@ -1,0 +1,10 @@
+# Workers Assets 原生 _headers（仅资产层生效，不产生 Worker 请求、不占免费额度）
+# 背景：2026-11-29 run_worker_first 数组化后，静态子资源由边缘资产层直出、
+# 不再过 Worker 的 withSecurityHeaders——用 /* 通配补回仍有意义的两个：
+# nosniff（防 MIME 混淆）与 CORP same-origin（防跨站热链嵌入），
+# 覆盖 /css/* /js/* 及未来根级新增的 favicon/robots 等杂项文件。
+# CSP/XFO/HSTS 属文档级头，由 HTML 承载（HTML 全部强制 worker-first），勿在此重复；
+# 本文件对 Worker 生成的响应不生效（实测穿过 ASSETS.fetch 时与「已有头不覆盖」无冲突）。
+/*
+  Cross-Origin-Resource-Policy: same-origin
+  X-Content-Type-Options: nosniff
