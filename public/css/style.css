@@ -930,3 +930,97 @@ input[type="file"]::file-selector-button:hover {
   .wb-skel::after { animation: none; }
   .swr-stamp:active { transform: none; }
 }
+
+/* ============================================================
+   批改进行中：两位评分员小人（v0.2 P2）
+   —— 挂 #wb-review-stage（批改中填充，完成后清空）。
+   小人用内联 SVG（不用 Unicode ♟：部分平台会渲染成彩色 emoji 而非线条棋子）。
+   只动 transform / opacity（合成器友好，与 mobile.css:14-17 规格一致）。
+   ============================================================ */
+.rv-stage {
+  margin-top: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--bg-soft);
+  padding: 14px 16px;
+  animation: contentReveal .22s cubic-bezier(.2,.8,.2,1) both;
+}
+.rv-stage-row {
+  display: flex; align-items: flex-end; justify-content: center;
+  gap: 22px; min-height: 76px;
+}
+.rv-pawn {
+  display: flex; flex-direction: column; align-items: center; gap: 6px;
+  /* 气泡需要比小兵宽才读得下去：148px 下限让短句一行放得下；窄屏用 42vw 兜底 */
+  width: 148px; max-width: 42vw;
+  transition: opacity .2s ease, transform .2s ease;
+}
+.rv-pawn svg { width: 34px; height: 44px; display: block; }
+.rv-pawn .rv-pawn-body { fill: var(--text-soft); transition: fill .2s ease; }
+.rv-pawn.is-active .rv-pawn-body { fill: var(--primary); }
+.rv-pawn.is-idle { opacity: .45; }
+.rv-pawn-name { font-size: 11px; color: var(--text-light); letter-spacing: .3px; }
+/* 思考中：轻微上下浮动（transform only） */
+.rv-pawn.is-thinking svg { animation: rvPawnThink 1.6s ease-in-out infinite; }
+.rv-pawn.is-thinking:nth-child(2) svg { animation-delay: .4s; }
+/* 落笔评分：快速点头 */
+.rv-pawn.is-scoring svg { animation: rvPawnNod .9s ease-in-out infinite; }
+.rv-pawn.is-scoring:nth-child(2) svg { animation-delay: .25s; }
+/* 第三位小人（仲裁）：从右侧滑入 */
+.rv-pawn.is-referee { animation: rvRefereeIn .32s cubic-bezier(.2,.8,.2,1) both; }
+.rv-pawn.is-referee .rv-pawn-body { fill: var(--success); }
+@keyframes rvPawnThink {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-3px); }
+}
+@keyframes rvPawnNod {
+  0%, 100% { transform: translateY(0) rotate(0deg); }
+  50% { transform: translateY(2px) rotate(-4deg); }
+}
+@keyframes rvRefereeIn {
+  from { opacity: 0; transform: translateX(18px); }
+  to { opacity: 1; transform: none; }
+}
+/* 思考气泡（打字机评价要点） */
+.rv-bubble {
+  position: relative;
+  min-height: 34px; max-width: 100%;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+  padding: 6px 9px;
+  font-size: 12px; line-height: 1.55;
+  color: var(--text-soft);
+  font-family: var(--font-review);
+}
+.rv-bubble:empty { display: none; }
+.rv-bubble::after {
+  content: ''; position: absolute; bottom: -5px; left: 50%;
+  width: 8px; height: 8px; margin-left: -4px;
+  background: var(--bg);
+  border-right: 1px solid var(--border); border-bottom: 1px solid var(--border);
+  transform: rotate(45deg);
+}
+.rv-caret {
+  display: inline-block; width: 1px; height: 1em;
+  background: var(--text-light); vertical-align: -2px; margin-left: 1px;
+  animation: rvCaret 1s steps(2) infinite;
+}
+@keyframes rvCaret { 0%, 49% { opacity: 1; } 50%, 100% { opacity: 0; } }
+/* 阶段文字 */
+.rv-stage-label {
+  margin-top: 12px; text-align: center;
+  font-size: 12px; color: var(--text-light); letter-spacing: .3px;
+}
+.rv-stage-dots { display: inline-flex; gap: 4px; margin-left: 8px; vertical-align: 1px; }
+.rv-stage-dots i {
+  width: 5px; height: 5px; border-radius: 50%;
+  background: var(--border); transition: background .2s ease;
+}
+.rv-stage-dots i.on { background: var(--primary); }
+
+@media (prefers-reduced-motion: reduce) {
+  .rv-stage, .rv-pawn.is-referee { animation: none !important; }
+  .rv-pawn.is-thinking svg, .rv-pawn.is-scoring svg, .rv-caret { animation: none !important; }
+  .rv-pawn { transition: none !important; }
+}

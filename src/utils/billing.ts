@@ -133,6 +133,8 @@ export interface ModelConfig {
   baseUrl: string | string[];
   model: string;
   vision: { key: string; baseUrl: string; model: string } | null;
+  /** 上游协议（缺省 'openai'）。'systemone' = TypeSafe Jev 专有协议，客户端须走 typesafe.ts */
+  protocol?: 'openai' | 'systemone';
 }
 
 /** modelId：'llm:agnes-flash' / 'llm:deepseek-flash' / 'byok'（明文 Key 仅内网） */

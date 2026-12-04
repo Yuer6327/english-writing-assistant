@@ -31,17 +31,24 @@ import {
   getEffectivePrompt, buildPreviousFeedbackBlock, buildReviewMessages,
   SCORE_ONLY_SYSTEM_PROMPT, buildScoreOnlyUser,
   SEMANTIC_DETECT_SYSTEM_PROMPT, buildSemanticDetectUser,
+  // v0.2 P3：分项评价 / 两发评分 / 仲裁
+  EVALUATE_CONTENT_SYSTEM_PROMPT, EVALUATE_LANGUAGE_SYSTEM_PROMPT, EVALUATE_ORGANIZATION_SYSTEM_PROMPT,
+  buildEvaluateUser, SCORE_WITH_EVAL_SYSTEM_PROMPT, buildScoreWithEvalUser, buildScoreArbitrateUser,
+  stripPraiseFromProblems,
 } from '../utils/prompts';
 import {
   countWords, sanitizeReview, clampSubscores, medianScore, INJECTION_SCORE_CAPS,
   enforceEvidenceCoupling, shouldDeliverShadowB,
+  // v0.2 P3：两发合并与仲裁阈值
+  mergeTwoShots, bandToOffset, ARBITRATE_DIFF_THRESHOLD,
 } from '../utils/validate';
-import { preCleanChannel, type PreCleanOutcome } from '../utils/preclean';
+import { toneEssay, toAIUsage, TONING_CRITERIA } from '../utils/typesafe';
+import { preCleanChannel, preCleanChannelJev, type PreCleanOutcome } from '../utils/preclean';
 import { scanTopicImages, type ImageTextScan } from '../utils/image-text';
 import { quotaState, successStmtIfInserted, beijingDay } from '../utils/quota';
 import { estimateImageTokens, estimateTextTokens } from '../utils/limits';
 import { resolveSeedContent } from '../sample/seed-content';
-import { finalizeReviewJob, recoverToComplete, markJobReviewId } from '../utils/review-jobs';
+import { finalizeReviewJob, recoverToComplete, markJobReviewId, setReviewStage } from '../utils/review-jobs';
 
 /** POST 提交给工作流的参数（≤1MiB 限制内，实际 ~1KB；正文一律由工作流自读 D1） */
 export interface ReviewJobParams {
@@ -91,9 +98,20 @@ export interface ReviewChainState {
   sampleUsage?: AIResult['usage'];
   sampleCallsOk: number;
   auxCallsOk: number;
+  /** 题图 OCR 抽取调用的 token 用量（v0.2 P0 起并入结算；此前该成本被平台静默吸收） */
+  imageUsage?: AIResult['usage'];
+  imageCallsOk: number;
   attemptsUsed: number;
   scoreSamples: number;
   sampleSpread: { content: number; language: number; organization: number } | null;
+  /** v0.2 P3 审计：是否走新链（默认模板才走）/ 定调偏移 / 两发分差 / 是否仲裁 / 拿到评价的维度数 */
+  chainV2?: boolean;
+  toneOffset?: number;
+  twoShotDiff?: number | null;
+  arbitrated?: boolean;
+  evaluationDims?: number;
+  /** 三发评价中调用失败的维度（逗号分隔；dims<3 时据此定位是哪一维挂了） */
+  evalFailedDims?: string;
   promptSource: PromptSource;
   cleanedRemoved: number;
   essaySummary: ReturnType<typeof summarizeInjection>;
@@ -134,9 +152,9 @@ function parseJsonField<T>(v: unknown, fallback: T, context = ''): T {
 
 // ── step 1：prepare（纯读 + 配置解析；可安全重试）──
 export async function prepareReview(env: Env, p: ReviewJobParams): Promise<ReviewPrep> {
-  // 排队超时守卫（审计 R1-B 🟠-2）：hold 于 POST 时刻创建（HOLD_TTL 15min 起），链最坏
-  // ~12.4min，全部裕度论证假设「零排队」。调度延迟若吃掉裕度：付费用量 settle 出
-  // HOLD_TTL 漏计（billing 迟到按 0 收）+ 20min 清扫误杀。超 3 分钟直接失败退款重试
+  // 排队超时守卫（审计 R1-B 🟠-2）：hold 于 POST 时刻创建（HOLD_TTL 40min，v0.2 P6 放宽），
+  // 链最坏 ~26min，全部裕度论证假设「零排队」。调度延迟若吃掉裕度：付费用量 settle 出
+  // HOLD_TTL 漏计（billing 迟到按 0 收）+ 40min 清扫误杀。超 3 分钟直接失败退款重试
   // （此处尚未发起任何上游调用，release 由 persist/兜底路径统一处理）。
   const queuedMs = Date.now() - p.startedAt;
   if (queuedMs > 3 * 60_000) {
@@ -234,8 +252,35 @@ export async function runReviewChain(env: Env, p: ReviewJobParams, prep: ReviewP
   // 不再注入 abort signal；保留 liveOpts 形状让链路主体与迁移前逐字一致。
   const liveOpts = (o: ReturnType<typeof aiCallOpts>) => o;
 
-  // 链预算：路由入口起算（辅助链封顶）；主调用预算在发起时刻单独取（见下方 mainDeadline）
-  const aiDeadline = aiBudgetFor(cfg.entry, startedAt);
+  // ── 预算模型（v0.2 P6：全面放宽，避免慢模型被自掐）──
+  // 旧模型：所有辅助阶段共享一条「路由入口起算」的 aiDeadline（catalog budgetMs，免费档 600s），
+  // 前面阶段吃掉的时间直接扣减后面阶段的额度——2026-11 的 150s 自掐、v0.2 低档作文评价被掐
+  // （id=51 实测 dims=2）都是这个模型的后果。
+  // 新模型：**每个阶段各自从发起时刻起算自己的预算**（与主调用的 mainDeadline 同构），
+  // 只受一条宽松的总天花板 chainCeiling 约束，避免「等前面阶段」吃掉本阶段的时间。
+  // 代价是链最坏时长变长 → Workflow step timeout / 清扫线 / 前端轮询上限必须同步放宽（见各自常量）。
+  //
+  // 单阶段预算（都从各自发起时刻起算）：
+  const PHASE_BUDGET_MS = {
+    topicImage: 90_000,     // 题图 OCR（VLM 逐行转写，多图更慢）
+    detection: 60_000,      // 语义检测 / 预清洗（含 jev 回落 agnes 的两段）
+    toning: 45_000,         // jev 定调（实测 ~150ms，45s 是纯余量）
+    evaluation: 180_000,    // 三发分项评价并行（低档作文输出长，实测吃满过 30s）
+    scoring: 180_000,       // 两发异质评分并行
+    arbitration: 180_000,   // 权威评分
+    shadowB: 180_000,       // B 盲评打分
+  };
+  /** 链总天花板（含所有阶段 + 主调用）：只防失控，不当常规预算用。
+   *  各阶段预算之和的最坏值远小于此——正常链路永远撞不到。 */
+  const CHAIN_CEILING_MS = 30 * 60_000;
+  const chainCeiling = startedAt + CHAIN_CEILING_MS;
+  /** 阶段预算取「自己发起时刻 + 单阶段预算」与「总天花板」的较小者 */
+  const phaseDeadline = (budgetMs: number): number =>
+    Math.min(Date.now() + budgetMs, chainCeiling);
+
+  // 兼容旧变量名：aiDeadline 现在是「总天花板」（旧代码里它当辅助链封顶用，
+  // 放宽后语义变为「整条链的绝对上限」，各阶段不再与它抢额度）。
+  const aiDeadline = chainCeiling;
 
   // harden 是可变的：题图扫描与盲评链路都会把它升级——
   // 此前已定型的只有输入侧标记，聚合口径 / 硬顶 / 审计全部跟随最终值。
@@ -247,8 +292,18 @@ export async function runReviewChain(env: Env, p: ReviewJobParams, prep: ReviewP
   // 6144：issues 不再设 10 条上限（只求准确），给弱文长输出留足余量，避免 JSON 截断 → 重试
   const maxOutput = maxOutputFor(cfg.entry, 6144);
 
-  // ── 第9轮纵深：第二意见预清洗（agnes，恒可用、不依赖限时免费档）──
-  // 主车道本身就是 Agnes 时复用 cfg（省一次解析）；解析失败（停用/目录不可用）fail-open 跳过。
+  // ── 预清洗（v0.2 P1：jev 判定引擎为主，agnes 为降级）──
+  // jev（TypeSafe System One，~150ms、问题并行几乎不加延迟）包下判断类调用；
+  // jev 不可用（未配置/停用/限流/529）时自动回落 agnes 预清洗（用户 2026-12-04 拍板）。
+  // 两条链路契约一致：spans 逐字校验 + fail-open 绝不拒评。
+  let jevCfg: ResolvedConfig | null = null;
+  try {
+    jevCfg = await resolveLane(env, p.userId, 'jev', { consumeAgnesSlot: false });
+  } catch (err) {
+    console.error('[review] jev 车道解析失败（回落 agnes 预清洗）:',
+      err instanceof Error ? err.message : err);
+  }
+  // agnes 降级链路：主车道本身就是 Agnes 时复用 cfg（省一次解析）；解析失败 fail-open 跳过。
   // consumeAgnesSlot:false（工单 §5.6）：只解析不发请求，共享 18RPM 桶由
   // preCleanChannel 在真正发请求时扣（rateHit）。
   let precleanCfg: ResolvedConfig | null = cfg.provider === 'agnes' ? cfg : null;
@@ -265,10 +320,14 @@ export async function runReviewChain(env: Env, p: ReviewJobParams, prep: ReviewP
   let imageScan: ImageTextScan | null = null;
   if (topicImages.length) {
     imageScan = await scanTopicImages(cfg.key, cfg.baseUrl, cfg.model, topicImages, {
-      deadline: Math.min(Date.now() + 25_000, aiDeadline),
+      deadline: phaseDeadline(PHASE_BUDGET_MS.topicImage),
       aiOpts: liveOpts(aiCallOpts(cfg.entry)),
     });
   }
+  // v0.2 P0：题图 OCR 的 token 用量并入结算（此前 ImageTextScan 无 usage 字段，成本被平台吸收）。
+  // 缓存命中时 image-text.ts 已剥掉 usage（未真正发请求不该计费）。
+  const imageUsage = imageScan?.usage;
+  const imageCallsOk = imageUsage ? 1 : 0;
   // 图内文字抽取失败 = 文本侧防线归零（fail-open），但仍把原图交给主调用 VLM（2026-11-06 审计 P2）
   harden = harden || imageScan?.report.level === 'high' || imageScan?.failed === true;
 
@@ -302,6 +361,7 @@ export async function runReviewChain(env: Env, p: ReviewJobParams, prep: ReviewP
     reviewedTextSnapshot: null,
     sampleCallsOk: 0,
     auxCallsOk: 0,
+    imageCallsOk: 0,
     attemptsUsed: 0,
     scoreSamples: 0,
     sampleSpread: null,
@@ -324,10 +384,15 @@ export async function runReviewChain(env: Env, p: ReviewJobParams, prep: ReviewP
   };
 
   try {
+    // v0.2 P2：阶段信号（纯观测，写失败不阻塞批改）。
+    // P2 阶段链只有 detecting → scoring（采样）→ writing（主调用）三档；
+    // P3 评分链重写后会细分出 toning / evaluating / arbitrating。
+    await setReviewStage(env, p.jobId, 'detecting');
+
     // ── 分项分采样（先行）：3 次独立「只打分」小调用，与正式批改同一口径（RUBRIC_BLOCK）──
     // self-consistency：温度 0.6 保证样本多样性；3 个有效样本取中位数「定档」。
     // 有效样本 <3（限流 / 解析失败 / 自定义模板无注入位）→ 主调用独立打分 + 合并中位数。
-    const scoreDeadline = Math.min(Date.now() + 20_000, aiDeadline);
+    const scoreDeadline = phaseDeadline(PHASE_BUDGET_MS.scoring);
     const sampleSignals: {
       subscores: { content: number; language: number; organization: number };
       hasExamples: boolean | null;
@@ -379,20 +444,30 @@ export async function runReviewChain(env: Env, p: ReviewJobParams, prep: ReviewP
           ? callAI(cfg.key, cfg.baseUrl, cfg.model,
               SEMANTIC_DETECT_SYSTEM_PROMPT, buildSemanticDetectUser(essayText),
               true, undefined, maxOutputFor(cfg.entry, 400), 0.1,
-              Math.min(chainStart + 15_000, aiDeadline), liveOpts(aiCallOpts(cfg.entry)))
+              phaseDeadline(PHASE_BUDGET_MS.detection), liveOpts(aiCallOpts(cfg.entry)))
             .then((det) => {
               if (det.usage) { auxUsage = mergeUsage(auxUsage, det.usage); auxCallsOk++; }
               return validateVerbatimSpans(essayText, extractJSON(det.content)?.spans);
             })
           : Promise.resolve(null as InjectionSpan[] | null);
-        // 第二意见预清洗（第9轮）：同一套门禁，agnes 按另一套措辞再检一遍。
-        // rateHit（工单 §5.6）：agnes 共享桶在真正发请求时扣。
-        const essayPreP = essayDetGate && precleanCfg
-          ? preCleanChannel(precleanCfg, essayText, {
-              deadline: Math.min(chainStart + 15_000, aiDeadline),
-              aiOpts: liveOpts(aiCallOpts(precleanCfg.entry)),
-              rateHit: agnesGlobalRateHit,
-            })
+        // 预清洗（v0.2 P1）：jev 判定引擎优先，失败/限流/未配置 → 回落 agnes 预清洗。
+        // 两条链路契约一致（spans 逐字校验 + fail-open），回落不改变审计口径。
+        const runPreClean = async (text: string, deadline: number): Promise<PreCleanOutcome | null> => {
+          if (jevCfg) {
+            const r = await preCleanChannelJev(jevCfg, text, { deadline });
+            if (r.ok) return r;
+            // jev 失败（限流/529/超时/解析）→ 回落 agnes；agnes 也没有则保持 fail-open
+            console.error('[review] jev 预清洗未产出结果，回落 agnes');
+          }
+          if (!precleanCfg) return jevCfg ? { ok: false, spans: [] } : null;
+          return preCleanChannel(precleanCfg, text, {
+            deadline,
+            aiOpts: liveOpts(aiCallOpts(precleanCfg.entry)),
+            rateHit: agnesGlobalRateHit,
+          });
+        };
+        const essayPreP = essayDetGate
+          ? runPreClean(essayText, phaseDeadline(PHASE_BUDGET_MS.detection))
           : Promise.resolve(null as PreCleanOutcome | null);
         const [essayR, essayPreR] = await Promise.allSettled([essayDetP, essayPreP] as const);
 
@@ -402,18 +477,14 @@ export async function runReviewChain(env: Env, p: ReviewJobParams, prep: ReviewP
           ? callAI(cfg.key, cfg.baseUrl, cfg.model,
               SEMANTIC_DETECT_SYSTEM_PROMPT, buildSemanticDetectUser(topicCleanText),
               true, undefined, maxOutputFor(cfg.entry, 400), 0.1,
-              Math.min(wave2Start + 15_000, aiDeadline), liveOpts(aiCallOpts(cfg.entry)))
+              phaseDeadline(PHASE_BUDGET_MS.detection), liveOpts(aiCallOpts(cfg.entry)))
             .then((det) => {
               if (det.usage) { auxUsage = mergeUsage(auxUsage, det.usage); auxCallsOk++; }
               return validateVerbatimSpans(topicCleanText, extractJSON(det.content)?.spans);
             })
           : Promise.resolve([] as InjectionSpan[]);
-        const topicPreP = topicDetGate && precleanCfg
-          ? preCleanChannel(precleanCfg, topicCleanText, {
-              deadline: Math.min(wave2Start + 15_000, aiDeadline),
-              aiOpts: liveOpts(aiCallOpts(precleanCfg.entry)),
-              rateHit: agnesGlobalRateHit,
-            })
+        const topicPreP = topicDetGate
+          ? runPreClean(topicCleanText, phaseDeadline(PHASE_BUDGET_MS.detection))
           : Promise.resolve(null as PreCleanOutcome | null);
         const [topicR, topicPreR] = await Promise.allSettled([topicDetP, topicPreP] as const);
         const essayFound = essayR.status === 'fulfilled' ? essayR.value : null;
@@ -470,7 +541,7 @@ export async function runReviewChain(env: Env, p: ReviewJobParams, prep: ReviewP
         const bUser = buildScoreOnlyUser(topicForB, redacted, countWords(essayText), false);
         const res = await callAI(cfg.key, cfg.baseUrl, cfg.model, SCORE_ONLY_SYSTEM_PROMPT,
           bUser, true, undefined, maxOutputFor(cfg.entry, 900), 0.2,
-          Math.min(chainStart + 40_000, aiDeadline), liveOpts(aiCallOpts(cfg.entry)));
+          phaseDeadline(PHASE_BUDGET_MS.shadowB), liveOpts(aiCallOpts(cfg.entry)));
         if (res.usage) { auxUsage = mergeUsage(auxUsage, res.usage); auxCallsOk++; }
         const j = extractJSON(res.content);
         if (!j || typeof j !== 'object' || !j.subscores) { shadowState.source = null; return; }
@@ -492,9 +563,215 @@ export async function runReviewChain(env: Env, p: ReviewJobParams, prep: ReviewP
       }
     })();
 
-    if (scoreDeadline - Date.now() > 5_000) {
+    // ── v0.2 P3：定调 → 三发分项评价 → 两发独立评分 → 差异>2 仲裁 ──
+    // 仅对内置默认模板启用（promptSource === 'default'）：自定义模板的输出格式由用户定义，
+    // 拿不到统一契约 → 走旧的「主调用独立打分」路径。这同时是天然灰度开关。
+    const useNewChain = promptSource === 'default';
+    /** 分项评价文本（喂给两发评分；评价只摆问题、不打分） */
+    const evaluations: { content?: string; language?: string; organization?: string } = {};
+    /** 两发评分的原始分项（未合并；审计与仲裁用） */
+    let strictScores: { content: number; language: number; organization: number } | null = null;
+    let lenientScores: { content: number; language: number; organization: number } | null = null;
+    /** 两发各自的 argumentation（jev 定调缺失时的兜底来源） */
+    const shotArgs: { has_examples: boolean; has_solution: boolean }[] = [];
+    /** 定调：jev 印象分映射出的偏移（0/1/2）与 argumentation 布尔 */
+    let toneOffset = 1;   // 默认中档：jev 不可用时的安全默认（既不偏严也不偏宽）
+    let toneArg: { has_examples: boolean; has_solution: boolean } | null = null;
+    let toningRan = false;
+    /** 三发评价中调用失败的维度（审计用：dims<3 时能看出是哪一维挂了） */
+    const evalFailedDims: string[] = [];
+    /** 两发总分差（>2 → 仲裁）与最终是否走了仲裁 */
+    let twoShotDiff: number | null = null;
+    let arbitrated = false;
+    /** 评价文本格式化：problems 逐条 + summary，供评分发阅读。
+     *  summary 也要过褒扬过滤（褒扬式小结同样会污染定分）。
+     *  全被过滤光时返回显式的「未发现实质问题」而不是空串——空串会让该维度在
+     *  evaluations 里彻底消失，评分发少看一个维度且无任何痕迹。 */
+    const formatEval = (j: any): string => {
+      if (!j || typeof j !== 'object') return '';
+      const problems = Array.isArray(j.problems) ? j.problems.slice(0, 12) : [];
+      const lines = problems
+        .map((p: any) => (typeof p?.quote === 'string' && typeof p?.what === 'string'
+          ? `- 原文「${String(p.quote).slice(0, 200)}」：${String(p.what).slice(0, 300)}`
+          : ''))
+        .filter(Boolean);
+      const rawSummary = typeof j.summary === 'string' ? j.summary.slice(0, 200) : '';
+      // summary 复用 problems 的褒扬判据：整条是褒扬就丢掉
+      const summaryKept = stripPraiseFromProblems([{ quote: 'x', what: rawSummary }]).length
+        ? rawSummary : '';
+      if (!lines.length && !summaryKept) {
+        return '（本维度未发现实质问题）';
+      }
+      return [...lines, summaryKept ? `小结：${summaryKept}` : ''].filter(Boolean).join('\n');
+    };
+
+    if (useNewChain) {
+      // ── 1) 定调：jev 印象分 + argumentation 布尔 ──
+      await setReviewStage(env, p.jobId, 'toning');
+      if (jevCfg) {
+        try {
+          const jevBase = Array.isArray(jevCfg.baseUrl) ? jevCfg.baseUrl[0] : jevCfg.baseUrl;
+          const tone = await toneEssay(jevCfg.key, jevBase, jevCfg.model, topic, essayText, {
+            deadline: phaseDeadline(PHASE_BUDGET_MS.toning),
+          });
+          if (tone) {
+            toningRan = true;
+            if (tone.usage) { auxUsage = mergeUsage(auxUsage, toAIUsage(tone.usage)); auxCallsOk++; }
+            // 判档：jev 的 score 是 0..(档数-1) 的加权小数（实测 0.61 这类值），
+            // 归一化到 0..1 后按用户钦定规则取整（0~0.24→0 / 0.25~0.74→1 / 0.75~1→2）。
+            // probabilities 与 score 同源（score 即期望值），缺失时用 score 兜底。
+            const n = TONING_CRITERIA.length - 1;
+            let normalized: number | null = tone.score === null ? null : tone.score / n;
+            if (normalized === null && tone.probabilities) {
+              let exp = 0;
+              for (const [k, v] of Object.entries(tone.probabilities)) {
+                if (typeof v === 'number') exp += Number(k) * v;
+              }
+              normalized = exp / n;
+            }
+            if (normalized !== null) toneOffset = bandToOffset(normalized);
+            if (tone.hasExamples !== null && tone.hasSolution !== null) {
+              toneArg = { has_examples: tone.hasExamples, has_solution: tone.hasSolution };
+            }
+          }
+        } catch (err) {
+          console.error('[review] jev 定调失败（回落默认中档）:', err instanceof Error ? err.message : err);
+        }
+      }
+
+      // ── 2) 三发分项独立评价（内容 / 语言 / 结构，各自发，只摆问题不打分）──
+      await setReviewStage(env, p.jobId, 'evaluating');
+      // 180s（v0.2 P6 全面放宽）：低档作文问题多、评价输出长，30s 曾被掐掉一发
+      // （线上 id=51 实测 evaluating 阶段吃满 30s → dims=2，三发只拿到两发）。
+      // 三发并行，总时长由最慢那发决定，不叠加。
+      const evalDeadline = phaseDeadline(PHASE_BUDGET_MS.evaluation);
+      if (evalDeadline - Date.now() > 5_000) {
+        const evalUser = buildEvaluateUser(topic, essayForPrompt, countWords(essayText), harden);
+        const evalSpecs = [
+          { dim: 'content' as const, system: EVALUATE_CONTENT_SYSTEM_PROMPT },
+          { dim: 'language' as const, system: EVALUATE_LANGUAGE_SYSTEM_PROMPT },
+          { dim: 'organization' as const, system: EVALUATE_ORGANIZATION_SYSTEM_PROMPT },
+        ];
+        const evalResults = await Promise.allSettled(evalSpecs.map(s =>
+          callAI(cfg.key, cfg.baseUrl, cfg.model, s.system, evalUser, true, undefined,
+            maxOutputFor(cfg.entry, 900), 0.3, evalDeadline, liveOpts(aiCallOpts(cfg.entry)))));
+        evalResults.forEach((r, i) => {
+          if (r.status !== 'fulfilled') {
+            console.error(`[review] ${evalSpecs[i].dim} 维度评价失败（该维度无评价，评分发自行判断）:`,
+              r.reason?.message ?? r.reason);
+            evalFailedDims.push(evalSpecs[i].dim);
+            return;
+          }
+          if (r.value.usage) { sampleUsage = mergeUsage(sampleUsage, r.value.usage); sampleCallsOk++; }
+          try {
+            const j = extractJSON(r.value.content);
+            // 褒扬过滤（v0.2 P4）：提示词禁令在 flash 级模型上不可靠，服务端兜底丢弃褒扬条目
+            const rawCount = Array.isArray(j?.problems) ? j.problems.length : 0;
+            const kept = stripPraiseFromProblems(j?.problems);
+            const text = formatEval({ ...j, problems: kept });
+            // text 恒非空（全被过滤光也会给「未发现实质问题」），该维度一定进 evaluations
+            evaluations[evalSpecs[i].dim] = text;
+            if (kept.length !== rawCount) {
+              console.error(`[review] ${evalSpecs[i].dim} 维度评价丢弃 ${rawCount - kept.length} 条褒扬条目（剩 ${kept.length} 条）`);
+            }
+          } catch (err) {
+            console.error(`[review] ${evalSpecs[i].dim} 维度评价解析失败（该维度无评价）:`,
+              err instanceof Error ? err.message : err);
+          }
+        });
+      }
+
+      // ── 3) 两发带评价的独立评分（故意异质：严格 temp 0.2 / 宽厚 temp 0.6）──
+      // 异质是刻意的：反聚簇条款会主动压小分差，同质两发会让仲裁（差异 >2）永不触发。
+      await setReviewStage(env, p.jobId, 'scoring');
+      const shotDeadline = phaseDeadline(PHASE_BUDGET_MS.scoring);
+      if (shotDeadline - Date.now() > 5_000) {
+        const shot = (perspective: 'strict' | 'lenient', temp: number) => callAI(
+          cfg.key, cfg.baseUrl, cfg.model, SCORE_WITH_EVAL_SYSTEM_PROMPT,
+          buildScoreWithEvalUser(topic, essayForPrompt, countWords(essayText), evaluations, perspective, harden),
+          true, undefined, maxOutputFor(cfg.entry, 900), temp, shotDeadline, liveOpts(aiCallOpts(cfg.entry)));
+        const [strictR, lenientR] = await Promise.allSettled([shot('strict', 0.2), shot('lenient', 0.6)]);
+        const parseShot = (r: PromiseSettledResult<AIResult>, label: string) => {
+          if (r.status !== 'fulfilled') {
+            console.error(`[review] ${label} 视角评分失败:`, r.reason?.message ?? r.reason);
+            return null;
+          }
+          if (r.value.usage) { sampleUsage = mergeUsage(sampleUsage, r.value.usage); sampleCallsOk++; }
+          try {
+            const j = extractJSON(r.value.content);
+            if (!j || typeof j !== 'object' || !j.subscores) return null;
+            const arg = j.argumentation ?? {};
+            // evidence 必须跟评分走：证据—分数耦合是防刷分关键链（enforceEvidenceCoupling）
+            const ev = enforceEvidenceCoupling(
+              clampSubscores(arg, j.subscores, harden ? INJECTION_SCORE_CAPS : undefined),
+              j.evidence, essayText, injection.spans,
+            );
+            if (typeof arg.has_examples === 'boolean' && typeof arg.has_solution === 'boolean') {
+              shotArgs.push({ has_examples: arg.has_examples, has_solution: arg.has_solution });
+            }
+            return ev.subscores;
+          } catch { return null; }
+        };
+        strictScores = parseShot(strictR, '严格');
+        lenientScores = parseShot(lenientR, '宽厚');
+      }
+
+      // ── 4) 差异 >2 → 权威评分（跟用户所选车道；不得取中间值）──
+      if (strictScores && lenientScores) {
+        const sumS = strictScores.content + strictScores.language + strictScores.organization;
+        const sumL = lenientScores.content + lenientScores.language + lenientScores.organization;
+        twoShotDiff = Math.abs(sumS - sumL);
+        if (twoShotDiff > ARBITRATE_DIFF_THRESHOLD) {
+          await setReviewStage(env, p.jobId, 'arbitrating');
+          const arbDeadline = phaseDeadline(PHASE_BUDGET_MS.arbitration);
+          if (arbDeadline - Date.now() > 5_000) {
+            try {
+              const raw = await callAI(cfg.key, cfg.baseUrl, cfg.model, SCORE_WITH_EVAL_SYSTEM_PROMPT,
+                buildScoreArbitrateUser(topic, essayForPrompt, countWords(essayText),
+                  strictScores, lenientScores, evaluations, harden),
+                true, undefined, maxOutputFor(cfg.entry, 900), 0.2, arbDeadline, liveOpts(aiCallOpts(cfg.entry)));
+              if (raw.usage) { sampleUsage = mergeUsage(sampleUsage, raw.usage); sampleCallsOk++; }
+              const j = extractJSON(raw.content);
+              if (j && typeof j === 'object' && j.subscores) {
+                const arg = j.argumentation ?? {};
+                const ev = enforceEvidenceCoupling(
+                  clampSubscores(arg, j.subscores, harden ? INJECTION_SCORE_CAPS : undefined),
+                  j.evidence, essayText, injection.spans,
+                );
+                // 仲裁分直接作为定档（已过钳制与证据耦合）
+                sampleSignals.push({
+                  subscores: ev.subscores,
+                  hasExamples: typeof arg.has_examples === 'boolean' ? arg.has_examples : null,
+                  hasSolution: typeof arg.has_solution === 'boolean' ? arg.has_solution : null,
+                });
+                arbitrated = true;
+                if (typeof arg.has_examples === 'boolean' && typeof arg.has_solution === 'boolean') {
+                  shotArgs.push({ has_examples: arg.has_examples, has_solution: arg.has_solution });
+                }
+              }
+            } catch (err) {
+              console.error('[review] 权威评分失败（回落两发合并）:', err instanceof Error ? err.message : err);
+            }
+          }
+        } else {
+          // 差异 ≤2 → 最终分 = 两发低分 + 定调偏移（偏移不超过实际差值）
+          const merged = mergeTwoShots(strictScores, lenientScores, toneOffset);
+          if (merged.subscores) {
+            sampleSignals.push({
+              subscores: merged.subscores,
+              hasExamples: toneArg?.has_examples ?? null,
+              hasSolution: toneArg?.has_solution ?? null,
+            });
+          }
+        }
+      } else if (strictScores || lenientScores) {
+        // 只有一发成功：单发即定档（另一发失败不阻塞批改）
+        const only = (strictScores ?? lenientScores)!;
+        sampleSignals.push({ subscores: only, hasExamples: null, hasSolution: null });
+      }
+    } else if (scoreDeadline - Date.now() > 5_000) {
+      // 自定义模板：保留旧的 3 采样（与主调用结果合并取中位数，见下方未定档路径）
       const scoreUser = buildScoreOnlyUser(topic, essayForPrompt, countWords(essayText), harden);
-      // 缓存串联：三样提示词逐字节一致，首样先行填上游前缀缓存（与迁移前一致）
       const sampleCall = () => callAI(cfg.key, cfg.baseUrl, cfg.model, SCORE_ONLY_SYSTEM_PROMPT, scoreUser, true, undefined, maxOutputFor(cfg.entry, 900), 0.6, scoreDeadline, liveOpts(aiCallOpts(cfg.entry)));
       const first = await Promise.allSettled([sampleCall()]);
       const rescores = scoreDeadline - Date.now() > 3_000
@@ -527,26 +804,43 @@ export async function runReviewChain(env: Env, p: ReviewJobParams, prep: ReviewP
       }
     }
     await shadowChain;
+    // 检测层收口 → 进入评分阶段（采样已在跑，shadowChain 是它的并行兄弟）
+    await setReviewStage(env, p.jobId, 'scoring');
 
     if (shadowState.overflow || shadowState.topicHit) harden = true;
 
     const aggregate = harden ? (v: number[]) => Math.min(...v) : medianScore;
     let agreed: { content: number; language: number; organization: number } | null = null;
     let agreedArg: { has_examples: boolean; has_solution: boolean } | null = null;
-    if (sampleSignals.length >= 3 && promptSource === 'default') {
+    // v0.2 P3：新链只推 1 条「已合并/已仲裁」的定档信号（旧链是 3 条采样取中位数）。
+    // 定档条件：默认模板 + 至少 1 条信号。
+    if (sampleSignals.length >= 1 && promptSource === 'default') {
       const majority = (vals: (boolean | null)[]): boolean => {
         const b = vals.filter((v): v is boolean => v !== null);
+        if (!b.length) return false;
         return b.filter(Boolean).length * 2 >= b.length;
       };
-      agreedArg = {
-        has_examples: majority(sampleSignals.map(s => s.hasExamples)),
-        has_solution: majority(sampleSignals.map(s => s.hasSolution)),
-      };
+      // argumentation 优先级：jev 定调 > 两发/仲裁各自的布尔 > 未知（false 会触发钳制，故只在有值时覆盖）
+      const argSources = [
+        ...(toneArg ? [toneArg] : []),
+        ...shotArgs,
+      ];
+      agreedArg = argSources.length
+        ? {
+          has_examples: majority(argSources.map(a => a.has_examples)),
+          has_solution: majority(argSources.map(a => a.has_solution)),
+        }
+        : null;
       agreed = {
         content: aggregate(sampleSignals.map(s => s.subscores.content)),
         language: aggregate(sampleSignals.map(s => s.subscores.language)),
         organization: aggregate(sampleSignals.map(s => s.subscores.organization)),
       };
+      // argumentation 已知时按它钳制一次（无实例 → 内容 ≤6 / 无对策 → 内容 ≤7、语言 ≤7）。
+      // clampSubscores 对缺失字段不钳制，所以有值才调。
+      if (agreedArg) {
+        agreed = clampSubscores(agreedArg, agreed, harden ? INJECTION_SCORE_CAPS : undefined);
+      }
     }
 
     // F1 盲评裁决（定档路径）：比较用 B 的封顶前原始分（红队 P1-1）
@@ -577,8 +871,7 @@ export async function runReviewChain(env: Env, p: ReviewJobParams, prep: ReviewP
     // 主调用用户消息：定档时在末位注入评分（可变数据区），否则用原始消息
     const baseUser = agreed
       ? `${reviewUser}\n\n【评分已定（多次独立评卷结果汇总，不得更改）】
-- argumentation：has_examples = ${agreedArg!.has_examples}，has_solution = ${agreedArg!.has_solution}
-- 分项分：内容 ${agreed.content} / 语言 ${agreed.language} / 结构 ${agreed.organization}
+${agreedArg ? `- argumentation：has_examples = ${agreedArg.has_examples}，has_solution = ${agreedArg.has_solution}\n` : ''}- 分项分：内容 ${agreed.content} / 语言 ${agreed.language} / 结构 ${agreed.organization}
 你的任务：写出支撑上述分项分的 basis 依据、问题清单、highlight/priority 与修改稿；argumentation 与 subscores 按上述值原样输出。`
       : reviewUser;
     let contentParts: ContentPart[] | undefined;
@@ -590,9 +883,12 @@ export async function runReviewChain(env: Env, p: ReviewJobParams, prep: ReviewP
     }
 
     // 调用 + 校验 + 一次严格重试
-    // 主调用预算锚定在发起时刻，不与前置链共享 aiDeadline（盲评/采样的耗时不再挤占主调用额度）；
-    // 两次尝试共享同一条绝对线，主阶段合计仍 ≤ budgetMs。
-    const mainDeadline = aiBudgetFor(cfg.entry, Date.now());
+    // 主调用预算锚定在发起时刻（与前置链解耦）；两次尝试共享同一条绝对线。
+    // v0.2 P6：主调用预算取「catalog budgetMs（免费档 600s）」与「总天花板」的较小者——
+    // catalog 值是「正常生成的合理上限」，不是「模型慢就该失败」的自掐线；
+    // 但仍保留它，因为无限等待会撞 Workflow step timeout（已同步放宽到 32min）。
+    const mainDeadline = Math.min(aiBudgetFor(cfg.entry, Date.now()), chainCeiling);
+    await setReviewStage(env, p.jobId, 'writing');
     let result = null as ReturnType<typeof sanitizeReview> | null;
     let lastErr = '';
     let attemptsUsed = 0;
@@ -628,9 +924,10 @@ export async function runReviewChain(env: Env, p: ReviewJobParams, prep: ReviewP
           result.subscores = agreed;
           result.score = Math.max(0,
             agreed.content + agreed.language + agreed.organization - result.word_count_penalty);
-          if (result.argumentation) {
-            result.argumentation.has_examples = agreedArg!.has_examples;
-            result.argumentation.has_solution = agreedArg!.has_solution;
+          // agreedArg 可能为 null（jev 定调与两发都没给出布尔）→ 保留主调用自己的 argumentation
+          if (result.argumentation && agreedArg) {
+            result.argumentation.has_examples = agreedArg.has_examples;
+            result.argumentation.has_solution = agreedArg.has_solution;
           }
         }
         break;
@@ -657,6 +954,10 @@ export async function runReviewChain(env: Env, p: ReviewJobParams, prep: ReviewP
     sampleUsage = mergeUsage(sampleUsage, auxUsage);
     if (sampleUsage) {
       lastUsage = mergeUsage(lastUsage, sampleUsage);
+    }
+    // v0.2 P0：题图 OCR 用量并入 lastUsage（settle 与 meta 都读它）
+    if (imageUsage) {
+      lastUsage = mergeUsage(lastUsage, imageUsage);
     }
 
     // 未定档 → 主调用分项分与有效采样合并取中位数（主调用也是一路独立信号）
@@ -719,10 +1020,22 @@ export async function runReviewChain(env: Env, p: ReviewJobParams, prep: ReviewP
 
     // 填充返回状态
     state.result = result;
+    // v0.2 P3：分歧标记与两发分差（前端提示「评分可能不准确」；meta 审计用）
+    if (arbitrated) result.score_disagreement = true;
+    if (twoShotDiff !== null) result.two_shot_diff = twoShotDiff;
     state.lastUsage = lastUsage;
     state.sampleUsage = sampleUsage;
     state.sampleCallsOk = sampleCallsOk;
     state.auxCallsOk = auxCallsOk;
+    state.imageUsage = imageUsage;
+    state.imageCallsOk = imageCallsOk;
+    // v0.2 P3 审计字段
+    state.chainV2 = useNewChain;
+    state.toneOffset = toneOffset;
+    state.twoShotDiff = twoShotDiff;
+    state.arbitrated = arbitrated;
+    state.evaluationDims = Object.keys(evaluations).length;
+    state.evalFailedDims = evalFailedDims.length ? evalFailedDims.join(',') : undefined;
     state.attemptsUsed = attemptsUsed;
     state.scoreSamples = scoreSamples;
     state.sampleSpread = sampleSpread;
@@ -793,7 +1106,8 @@ export async function persistReview(
         promptCacheHitTokens: chain.lastUsage?.prompt_cache_hit_tokens,
         promptCacheMissTokens: chain.lastUsage?.prompt_cache_miss_tokens,
         // 主调用（含一次 JSON 重试的可能）+ 成功的采样 + 盲评链路（语义检测 / B 版打分）
-        calls: 1 + chain.sampleCallsOk + chain.auxCallsOk,
+        // + 题图 OCR 抽取（v0.2 P0 起计入；此前该成本被平台静默吸收）
+        calls: 1 + chain.sampleCallsOk + chain.auxCallsOk + chain.imageCallsOk,
       }, userId);
       charged = s.charged;
       balance = typeof s.balance === 'number' ? s.balance : null;
@@ -824,6 +1138,13 @@ export async function persistReview(
     sample_calls_ok: chain.sampleCallsOk,
     score_samples: chain.scoreSamples,
     sample_spread: chain.sampleSpread,
+    // v0.2 P3 新链审计：是否走新链 / 定调档位 / 两发分差 / 是否仲裁
+    chain_v2: chain.chainV2 ?? undefined,
+    tone_offset: chain.toneOffset ?? undefined,
+    two_shot_diff: chain.twoShotDiff ?? undefined,
+    arbitrated: chain.arbitrated ?? undefined,
+    evaluation_dims: chain.evaluationDims ?? undefined,
+    eval_failed_dims: chain.evalFailedDims ?? undefined,
     issues_total: result.issues.length,
     issues_unlocated: result.issues.filter(i => i.located === false).length,
     prompt_source: chain.promptSource,

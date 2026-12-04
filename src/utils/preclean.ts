@@ -14,6 +14,7 @@
 
 import { callAI, extractJSON, type AICallOpts, type AIResult } from './ai';
 import { validateVerbatimSpans, type InjectionSpan } from './injection';
+import { detectInjectionSegments, toAIUsage } from './typesafe';
 import { PRECLEAN_SYSTEM_PROMPT, buildSemanticDetectUser } from './prompts';
 import type { ApiConfig } from '../types';
 
@@ -59,6 +60,32 @@ export async function preCleanChannel(
     return { ok: true, spans: parsePreCleanSpans(text, raw.content), usage: raw.usage };
   } catch (err) {
     console.error('[preclean] 预清洗失败（跳过）:', err instanceof Error ? err.message : err);
+    return { ok: false, spans: [] };
+  }
+}
+
+/**
+ * v0.2 P1：Jev 判定引擎版预清洗（主路径），agnes 版作为降级。
+ * Jev 返回概率而非逐字片段 → 分段编号判定「哪一段可疑」，命中段再交给
+ * validateVerbatimSpans 逐字定位（判定器决定段落、本地校验决定字，校验链不可被上游欺骗）。
+ * 契约与 preCleanChannel 完全一致：绝不 throw、fail-open、spans 逐字校验。
+ */
+export async function preCleanChannelJev(
+  cfg: ApiConfig,
+  text: string,
+  opts: { deadline: number },
+): Promise<PreCleanOutcome> {
+  try {
+    const baseUrl = Array.isArray(cfg.baseUrl) ? cfg.baseUrl[0] : cfg.baseUrl;
+    const det = await detectInjectionSegments(cfg.key, baseUrl, cfg.model, text, {
+      deadline: opts.deadline,
+    });
+    if (!det) return { ok: false, spans: [] };
+    // 命中段落 → 逐字校验（与 agnes/语义检测器同一道本地闸门）
+    const spans = validateVerbatimSpans(text, det.flaggedSegments);
+    return { ok: true, spans, usage: toAIUsage(det.usage) };
+  } catch (err) {
+    console.error('[preclean] jev 预清洗失败（跳过）:', err instanceof Error ? err.message : err);
     return { ok: false, spans: [] };
   }
 }

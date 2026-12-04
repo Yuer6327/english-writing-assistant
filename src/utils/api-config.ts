@@ -314,6 +314,7 @@ export async function resolveLane(
     baseUrl: cfg.baseUrl,
     model: cfg.model,
     vision: cfg.vision ?? null,
+    protocol: cfg.protocol ?? 'openai',
     serviceId,
     lane,
     entry,

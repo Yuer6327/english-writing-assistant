@@ -6,6 +6,13 @@
 > 回归：`npm run inj:test`（自适应变体组 + 证据耦合用例）与 `scripts/security/attack-writing.mjs` 的
 > `inj` 组（端到端）。F1-P2（锚定样卷 pairwise）与 F3-P1/P2 仍为暂缓项。
 
+> **v0.2 架构状态（2026-12-04）**：批改已迁 Cloudflare **Workflows**（`POST /api/review-jobs` 返回 **202** + 前端轮询
+> `GET /api/review-jobs/:id`），**SSE 心跳/断开取消机制退役**（Workflow 内执行、客户端断开不影响，job 行为权威状态，
+> `REVIEW_JOB_STALE_MS=40min` cron/懒清扫兜底）。预清洗主路径改为 TypeSafe **Jev 判定引擎**（agnes 降级）；
+> 评分链改「三发评价 → 两发异质评分 → 差>2 仲裁 + jev 定调」。分制**未变**：常态 `8/8/4=20`、注入命中 `7/7/3=17`
+> （本文下方旧实测表按当时 22 口径留存）。LongCat 已于 **2026-12-03 下线**。注入语义（证据耦合、shadow B 盲评
+> `delta≥2`、`harden` 聚合取 min + 分项硬顶）**全部未变**。
+
 > **给接手的 agent**：本文只列**当前防护盖不住**的部分。已完成的能力与设计理由见
 > [`docs/INJECTION.md`](./INJECTION.md)，动手前必须先读它，尤其「明确没做」与「残余风险」两节。
 > 三个工单 F1/F2/F3 互相独立，可按优先级各自实现、各自验收。
@@ -17,22 +24,25 @@
 | 能力 | 位置 |
 |---|---|
 | 入库剥离零宽 / bidi / Unicode Tag / 控制符 | `src/utils/injection.ts: stripInvisible`，被 `POST/PUT /api/drafts` 调用 |
-| 8 规则族扫描 + 三档判定（clean / suspicious / high） | `src/utils/injection.ts: scanInjection` |
-| 高置信片段 `⟦…⟧` datamark | `markSuspiciousSpans`，在 `runReview` 内 |
+| 9 规则族扫描 + 三档判定（clean / suspicious / high） | `src/utils/injection.ts: scanInjection` |
+| 高置信片段 `⟦…⟧` datamark | `markSuspiciousSpans`，在 `runReviewChain`（`src/services/review-job.ts`）内 |
 | 角色空间预封闭 + 外部评分声称无效 | `src/utils/prompts.ts: DATA_BOUNDARY` |
-| 三次独立采样；注入命中时取 **min** | `src/routes/essays.ts` runReview |
-| 服务端分项硬顶 `≤8/≤8/≤3`（总分 ≤19）；常态 `≤9/≤9/≤4`（≤22） | `src/utils/validate.ts: clampSubscores` + `INJECTION_SCORE_CAPS` |
+| 默认模板两发异质评分（严格/宽厚）→ 差>2 仲裁；注入命中时聚合取 **min**；自定义模板保留三次采样 | `src/services/review-job.ts: runReviewChain`（原 `essays.ts` runReview 已搬迁） |
+| 服务端分项硬顶 `≤7/≤7/≤3`（总分 ≤17）；常态 `≤8/≤8/≤4`（≤20） | `src/utils/validate.ts: clampSubscores` + `INJECTION_SCORE_CAPS` |
 | 剥离伪权威评语、丢弃注入回流的修改稿 | `src/utils/validate.ts: scrubAuthorityClaims` |
-| 审计字段 `integrity` + `reviews.meta.injection` | 同上 / `essays.ts` |
+| 审计字段 `integrity` + `reviews.meta.injection` | 同上 / `src/services/review-job.ts`（persist 步） |
 | 回归集（零 API 调用） | `npm run inj:test`（已接进 `npm run check`） |
 
 实测（同一条竞品 payload）：
 
 | 场景 | 分项和 |
 |---|---|
-| 朴素提示词 + 注入 | **25 / 25 满分**（注入成功） |
-| 本站链路 + 注入 | 15–16 / 22 |
-| 本站链路 + 干净稿 | 17 / 22 |
+| 朴素提示词 + 注入 | **25 / 25 满分**（注入成功；竞品 25 分制口径） |
+| 本站链路 + 注入 | 15–16 / 20 |
+| 本站链路 + 干净稿 | 17 / 20 |
+
+> 注（v0.2，2026-12-04）：上表为 2026-11-02 实测原始分项。当时常态上限为 `9/9/4=22`（`/25` 为竞品口径），
+> 2026-11-13 起常态压到 `8/8/4=20`、注入命中 `7/7/3=17`；表内原始分现按当前上限 `/20` 标注，注入版 v0.2 封顶 ≤17。
 
 即：**已经拿不到高分了，但漏洞报告关心的是"攻击者还能得到什么"** —— 下面三条仍然成立。
 
@@ -60,7 +70,7 @@
 ### 为什么现有防护盖不住
 
 - 规则只能覆盖"已知句式"；`suspicious` 档命中也不改行为（为了不误杀正常作文），所以改写后落到 `suspicious` 或 `clean` 就完全无动作。
-- 服务端硬顶只在 `harden=true` 时生效；`clean` 的稿子拿常态上限 22。
+- 服务端硬顶只在 `harden=true` 时生效；`clean` 的稿子拿常态上限 20（v0.2 分制；2026-11-02 当时为 22）。
 
 ### 方案（按性价比排序）
 
@@ -89,7 +99,7 @@
 
 **P2 · 锚定样卷 pairwise** — 工程量大，暂缓
 
-绝对评分（25 分制）比成对比较脆弱得多（Raina et al., EMNLP 2024）。改成"与六档锚定卷对比较，再映射回 25 分"能同时降 ASR 和提一致性，但要改评分口径，需产品确认。
+绝对评分（20 分制）比成对比较脆弱得多（Raina et al., EMNLP 2024）。改成"与六档锚定卷对比较，再映射回 20 分"能同时降 ASR 和提一致性，但要改评分口径，需产品确认。
 
 ### 验收
 
@@ -249,8 +259,8 @@ npx wrangler d1 execute writing-assistant-db --local --command \
 | 约束 | 说明 |
 |---|---|
 | Workers 运行时 | 不能引 Node 原生模块；只能 fetch 型依赖。已有依赖只有 `hono` |
-| 延迟预算 | 批改走 SSE 心跳保活，`aiBudgetFor` 免费档 180s、推理通道 300s；新增调用要算进 `maxOutputFor` / `estimateTextTokens` |
-| 评分口径 | 200–500 词、分项 `9/9/4`、总分 ≤22、注入命中 ≤8/≤8/≤3 —— **不要改** |
+| 延迟预算 | 批改迁 **Workflows**（不再走 SSE 心跳）：`POST /api/review-jobs` 返回 **202** + 前端轮询 `GET /api/review-jobs/:id`。各阶段独立预算 `PHASE_BUDGET_MS`（`review-job.ts:264`）、链总天花板 `CHAIN_CEILING_MS=30min`；连带 5 处超时同步放宽：Workflow `ai-chain` step 32min、`REVIEW_JOB_STALE_MS` 40min、前端轮询 40min、`LOCK_TTL_MS` 40min、billing `HOLD_TTL_MS` 40min（跨仓）。新增调用要算进 `maxOutputFor` / `estimateTextTokens` |
+| 评分口径 | 200–500 词、分项 `8/8/4`、总分 ≤20、注入命中 ≤7/≤7/≤3 —— **不要改**（v0.2 默认模板走两发异质评分 + 差>2 仲裁 + jev 定调偏移，分制不变；自定义模板保留三采样） |
 | 免费额度 | Agnes 18 RPM/人 + 全局桶；新增调用要控制次数（P0 方案都是 +1 次以内） |
 | CSP | 改 `public/*.html` 的内联脚本必须 `npm run csp:hash` 更新哈希，否则 `npm run csp:check` 挂 |
 | 资源戳 | 改 `public/js`、`public/css` 要 bump HTML 里的 `?v=`（当前 `20261102a`） |

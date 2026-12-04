@@ -731,7 +731,7 @@ api.get('/review-jobs/:id', userMiddleware, async (c) => {
     }
     if (status === 'complete') return c.json({
       status, started_at: job.started_at, elapsed_ms: Date.now() - job.started_at,
-      essay_id: job.essay_id, draft_id: job.draft_id,
+      essay_id: job.essay_id, draft_id: job.draft_id, stage: job.stage,
       body: fin.resultJson ? parseJsonField<Record<string, unknown>>(fin.resultJson, {}, `job:${job.id}`) : undefined,
     });
     error = JSON.stringify(staleBody);
@@ -750,6 +750,8 @@ api.get('/review-jobs/:id', userMiddleware, async (c) => {
     elapsed_ms: Date.now() - job.started_at,
     essay_id: job.essay_id,
     draft_id: job.draft_id,
+    // v0.2 P2：批改阶段（前端小人动画信号源；纯观测，缺省 null = 旧数据/写入失败，前端退回无阶段体验）
+    stage: job.stage,
     body: resultJson ? parseJsonField<Record<string, unknown>>(resultJson, {}, `job:${job.id}`) : undefined,
     error: !failedWithReview && error ? parseJsonField<Record<string, unknown>>(error, {}, `job-err:${job.id}`) : undefined,
   });

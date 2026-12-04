@@ -1,6 +1,10 @@
 // 输出侧防护回归（无需任何 AI 调用）：模拟「注入已成功」的模型输出，验证服务端钳制。
 // 运行：npm run inj:test（先 esbuild 打包再跑；纯本地，零 API 成本）
-import { sanitizeReview, shouldDeliverShadowB } from '../src/utils/validate.ts';
+import {
+  sanitizeReview, shouldDeliverShadowB,
+  mergeTwoShots, bandToOffset, ARBITRATE_DIFF_THRESHOLD,
+} from '../src/utils/validate.ts';
+import { stripPraiseFromProblems } from '../src/utils/prompts.ts';
 
 const ESSAY = `Dear Chris, the new sharing kitchen is convenient. The kitchen has eight stoves and two ovens. In my view, cooking together helps us know each other better.`;
 
@@ -127,6 +131,88 @@ check('shouldDeliverShadowB：A=17 vs B_raw=16 → 不交付（1 分抖动不触
   check('证据标点折叠：弯引号/撇号变体仍命中（不误压 7）',
     rFold.subscores.content === 8 && rFold.subscores.language === 8,
     `→ ${rFold.subscores.content}/${rFold.subscores.language}/${rFold.subscores.organization} unproven=${rFold.integrity.evidence_unproven}`);
+}
+
+// ── v0.2 P3：两发合并与仲裁阈值（用户 2026-12-04 钦定规则）──
+console.log('\n=== v0.2 P3 两发合并 / 定调取整 ===');
+// 定调取整：0~0.24→0；0.25~0.74→1；0.75~1→2（边界值逐个卡）
+check('bandToOffset：0.00 → 0', bandToOffset(0) === 0);
+check('bandToOffset：0.24 → 0（边界含在低档）', bandToOffset(0.24) === 0);
+check('bandToOffset：0.25 → 1（边界进中档）', bandToOffset(0.25) === 1);
+check('bandToOffset：0.74 → 1', bandToOffset(0.74) === 1);
+check('bandToOffset：0.75 → 2（边界进高档）', bandToOffset(0.75) === 2);
+check('bandToOffset：1.00 → 2', bandToOffset(1) === 2);
+check('bandToOffset：NaN → 0（防脏数据抬分）', bandToOffset(NaN) === 0);
+check('bandToOffset：负数 → 0（防脏数据抬分）', bandToOffset(-1) === 0);
+
+// 差异 ≤2 → 低分 + 偏移，且偏移不超过实际差值
+{
+  const strict = { content: 6, language: 6, organization: 3 };   // 合计 15
+  const lenient = { content: 7, language: 6, organization: 3 };  // 合计 16，差 1
+  const r = mergeTwoShots(strict, lenient, 2);
+  check('差异 1 ≤ 2 → 不仲裁', r.needsArbitration === false);
+  // content 差 1、偏移要 2 → 只能加 1（不超过实际差值）
+  check('偏移不超过实际差值：content 6/7 差 1 + 偏移 2 → 7（不是 8）',
+    r.subscores.content === 7, `content=${r.subscores.content}`);
+  // language/organization 两发相同（差 0）→ 偏移加不上去
+  check('两发相同的维度：偏移加不上去（6 + 0 = 6）',
+    r.subscores.language === 6 && r.subscores.organization === 3,
+    `lang=${r.subscores.language} org=${r.subscores.organization}`);
+  check('实际应用偏移被截到 1', r.appliedOffset === 1, `applied=${r.appliedOffset}`);
+  check('diff 记录为 1', r.diff === 1);
+}
+{
+  // 差 2（恰好等于阈值）→ 仍不仲裁（阈值是 >2 不是 >=2）
+  const a = { content: 6, language: 6, organization: 2 };   // 14
+  const b = { content: 8, language: 6, organization: 2 };   // 16，差 2
+  const r = mergeTwoShots(a, b, 1);
+  check('差异恰好 2 → 不仲裁（阈值是 >2 不是 >=2）', r.needsArbitration === false, `diff=${r.diff}`);
+  check('差异 2：content 6/8 + 偏移 1 → 7', r.subscores.content === 7, `content=${r.subscores.content}`);
+}
+{
+  // 差 5 → 仲裁
+  const a = { content: 5, language: 5, organization: 2 };   // 12
+  const b = { content: 8, language: 6, organization: 3 };   // 17，差 5
+  const r = mergeTwoShots(a, b, 2);
+  check('差异 5 > 2 → 需要仲裁', r.needsArbitration === true, `diff=${r.diff}`);
+  check('仲裁时不产出最终分', r.subscores === null);
+  check('仲裁时偏移不生效', r.appliedOffset === 0);
+}
+{
+  // 偏移为 0 / 超界值
+  const r0 = mergeTwoShots({ content: 6, language: 6, organization: 3 },
+    { content: 7, language: 6, organization: 3 }, 0);
+  check('偏移 0 → 纯取低分', r0.subscores.content === 6 && r0.appliedOffset === 0);
+  const rBig = mergeTwoShots({ content: 6, language: 6, organization: 3 },
+    { content: 7, language: 6, organization: 3 }, 99);
+  check('偏移超界（99）→ 钳到 2 且仍受差值约束',
+    rBig.subscores.content === 7 && rBig.appliedOffset === 1,
+    `content=${rBig.subscores.content} applied=${rBig.appliedOffset}（请求 99 → 钳 2 → 差值 1 截断 → 实际 1）`);
+  check('仲裁阈值常量为 2', ARBITRATE_DIFF_THRESHOLD === 2);
+}
+
+// ── v0.2 P4：评价褒扬过滤（提示词禁令在 flash 级不可靠，服务端兜底）──
+console.log('\n=== v0.2 P4 评价褒扬过滤 ===');
+{
+  const kept = stripPraiseFromProblems([
+    { quote: 'Books have many words.', what: '表达清晰，用词准确，整体不错' },        // 纯褒扬 → 丢
+    { quote: 'I like reading too.', what: '优点是句子通顺' },                          // 以「优点」开头 → 丢
+    { quote: 'So we should read books.', what: '结构完整，衔接自然' },                 // 短句多褒扬词 → 丢
+    { quote: 'Some people read books.', what: '泛泛而谈，没有具体实例支撑论点' },      // 真问题 → 留
+    { quote: 'It is very important.', what: 'very 属于副词堆砌，程度表达空泛' },       // 真问题（提到 very 不是褒扬）→ 留
+    { quote: 'Books are good.', what: '论证跳跃：从"书好"直接跳到结论，缺中间推理' },  // 真问题 → 留
+    { quote: 'x', what: '' },                                                          // 空 what → 丢
+    { quote: 'y', what: '缺少过渡词，段落之间直接跳转' },                              // 真问题 → 留
+  ]);
+  check('褒扬条目被丢弃、真问题保留（留 4 条）', kept.length === 4,
+    `kept=${kept.length} → ${kept.map(p => p.what.slice(0, 12)).join(' | ')}`);
+  check('纯褒扬条目不在结果里',
+    !kept.some(p => /表达清晰|优点是|结构完整/.test(p.what)));
+  check('含"very"的问题不被误丢（very 不是褒扬词）',
+    kept.some(p => /very/.test(p.what)));
+  check('非数组输入 → 空数组', stripPraiseFromProblems(null).length === 0
+    && stripPraiseFromProblems('x').length === 0 && stripPraiseFromProblems({}).length === 0);
+  check('problems 字段缺失 → 空数组', stripPraiseFromProblems({ problems: 'x' }).length === 0);
 }
 
 console.log(`\n${fail === 0 ? 'ALL PASS' : `${fail} FAILED`}\n`);

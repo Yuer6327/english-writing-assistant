@@ -100,6 +100,13 @@ export interface ReviewResult {
     evidence_unproven?: number;         // 无有效证据被压分的分项数
     shadow_used?: boolean;              // 盲评裁决生效：交付分来自 B 版本（注入确认生效）
   };
+  /**
+   * v0.2 P3：两位独立评分员意见差异较大（两发总分差 >2，已走权威评分）。
+   * 前端据此显示「评分可能不准确」提示。旧记录 / 未走新链时无此字段。
+   */
+  score_disagreement?: boolean;
+  /** v0.2 P3：两发总分差（审计用；未走新链时无此字段） */
+  two_shot_diff?: number;
 }
 
 /** 片段精修结果 */
@@ -138,4 +145,6 @@ export interface ApiConfig {
   model: string;
   /** BYOK 单独配置的视觉模型（未配置为 null） */
   vision?: { key: string; baseUrl: string; model: string } | null;
+  /** 上游协议（缺省 'openai'）。'systemone' = TypeSafe Jev 专有协议，须走 typesafe.ts 适配层 */
+  protocol?: 'openai' | 'systemone';
 }

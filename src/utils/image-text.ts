@@ -14,7 +14,7 @@
 // ============================================================
 
 import { callAI, extractJSON } from './ai';
-import type { ContentPart, AICallOpts } from './ai';
+import type { ContentPart, AICallOpts, AIResult } from './ai';
 import { stripInvisible, scanInjection, type InjectionReport } from './injection';
 
 /** 图内文字抽取提示词（system 位）：只转写、不解释、不翻译、不纠错（与手写 OCR 同纪律）。
@@ -35,6 +35,9 @@ export interface ImageTextScan {
   scanned: boolean;
   /** 抽取/解析失败（fail-open 照常批改，但审计上要与"扫了且干净"区分开） */
   failed?: boolean;
+  /** 抽取调用的 token 用量（v0.2 P0 起并入 settle——此前题图 OCR 的成本被平台静默吸收）。
+   *  缓存命中（未真正发请求）时为空：重复扫同一组图片不该重复计费。 */
+  usage?: AIResult['usage'];
 }
 
 const EMPTY_REPORT: InjectionReport = {
@@ -86,7 +89,9 @@ export async function scanTopicImages(
   cachePrune();
   const groupKey = await sha256Hex(images.join('\n'));
   const cached = scanCache.get(groupKey);
-  if (cached && cached.expireAt > Date.now()) return cached.scan;
+  // 命中缓存 = 本次没有真正发请求 → 必须剥掉 usage，否则同组图片被重复计费
+  // （跨用户同图命中是常态，计费会翻倍）
+  if (cached && cached.expireAt > Date.now()) return { ...cached.scan, usage: undefined };
 
   const contentParts: ContentPart[] = [
     { type: 'text', text: IMAGE_TEXT_USER_LINE },
@@ -107,6 +112,7 @@ export async function scanTopicImages(
       text: stripped.text,
       report: scanInjection(stripped.text, stripped.removed, stripped.tagged),
       scanned: true,
+      usage: raw.usage,
     };
     scanCache.set(groupKey, { scan, expireAt: Date.now() + CACHE_TTL_MS });
     return scan;

@@ -8,7 +8,7 @@
 import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from 'cloudflare:workers';
 import type { Env } from '../types';
 import { prepareReview, runReviewChain, persistReview, type ReviewJobParams, type ReviewPrep, type ReviewChainState } from '../services/review-job';
-import { finalizeJobAfterFailure } from '../utils/review-jobs';
+import { finalizeJobAfterFailure, setReviewStage } from '../utils/review-jobs';
 import * as billing from '../utils/billing';
 import { friendlyAIError } from '../utils/ai';
 
@@ -33,6 +33,8 @@ export class ReviewWorkflow extends WorkflowEntrypoint<Env, ReviewJobParams> {
     const step: WorkflowStep = runtimeCtx?.step ?? (runtimeEnvOrStep as WorkflowStep);
     const p = event.payload;
     try {
+      // v0.2 P2：stage 是纯观测信号（前端动画），写失败已在 setReviewStage 内吞掉，绝不阻塞批改。
+      await setReviewStage(env, p.jobId, 'queued');
       // step 1：纯读 + 配置解析。可安全重试（billing/D1 瞬时抖动）。
       // （回调返回标注 Promise<any>：安装版 workers-types 的 do 泛型要求 Serializable<T> 且
       //  与我们的形状不兼容——实际对象全是可结构化克隆的纯数据，类型滞后所致，运行时无差别。）
@@ -50,12 +52,15 @@ export class ReviewWorkflow extends WorkflowEntrypoint<Env, ReviewJobParams> {
       // step 2：AI 链。retries limit=0 —— 重试语义由链内既有策略承担（主调用严格重试一次、
       // 超时/配置类不重试、aux fail-open），step 级重试会造成整链双烧。delay 为类型必填、
       // limit=0 时永不生效。
-      // timeout 取 13 分钟：链最坏 ~12.4min（辅助 cap ~145s + 主调用 budgetMs 600s）+ 步开销。
+      // timeout 13min → 32min（v0.2 P6）：各阶段预算放宽后链最坏时长变长
+      // （题图 90s + 检测 60s×2 + 定调 45s + 评价 180s + 评分 180s + 仲裁 180s + 主调用 600s ≈ 23min，
+      //  加上 step 开销与 D1 往返）；必须 > 链总天花板 CHAIN_CEILING_MS（30min）才不会白跑。
       const chain: ReviewChainState = await step.do('ai-chain', {
         retries: { limit: 0, delay: '1 second' },
-        timeout: '13 minutes',
+        timeout: '32 minutes',
       }, (): Promise<any> => runReviewChain(env, p, prep));
       // step 3：结算 + 落库 + 计次 + job 终态（persistReview 内部已含失败处理）。
+      await setReviewStage(env, p.jobId, 'persisting');
       const resp = await step.do('persist', {
         retries: { limit: 0, delay: '1 second' },
         timeout: '3 minutes',

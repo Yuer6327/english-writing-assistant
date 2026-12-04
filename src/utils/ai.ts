@@ -8,15 +8,21 @@
 
 /** 单次 AI 请求超时（毫秒）；Cloudflare 客户端空闲超时约 100s，必须留出预算。
  *  40s 曾把 8000-token 的批改主调用（实测 33-70s 生成）掐成必现超时——提到 75s。
+ *  v0.2 P6（用户要求「时长限制尽量放宽，避免慢模型白跑」）：75s → 240s。
+ *  非流式调用没有字节流动，无法用空闲超时区分「慢」与「死」，只能给足绝对上限；
+ *  真正判死由各阶段自己的预算（review-job.ts 的 PHASE_BUDGET_MS）与链总天花板负责。
  *  流式调用（stream=true）不受此上限约束：字节持续流动，改用空闲超时（见 STREAM_IDLE_TIMEOUT_MS）。 */
-const AI_TIMEOUT_MS = 75000;
-/** 流式请求的空闲超时：超过该时长没有收到任何新 chunk 才判定连接死亡（每个 chunk 重置计时） */
-const STREAM_IDLE_TIMEOUT_MS = 60000;
+const AI_TIMEOUT_MS = 240000;
+/** 流式请求的空闲超时：超过该时长没有收到任何新 chunk 才判定连接死亡（每个 chunk 重置计时）。
+ *  v0.2 P6：60s → 180s。慢模型在长思考阶段可能几十秒不出正文（reasoning 帧也重置计时，
+ *  但纯 CPU 推理或上游排队时可能真的静默）；180s 仍远小于各阶段预算，不会掩盖真死连接。 */
+const STREAM_IDLE_TIMEOUT_MS = 180000;
 /** 空闲计时器重挂节流（Free plan CPU 降耗）：数据流动时至少间隔该时长才重挂一次；
- *  必须远小于 STREAM_IDLE_TIMEOUT_MS，保证「真空闲 ~55s+」语义不漂移 */
+ *  必须远小于 STREAM_IDLE_TIMEOUT_MS，保证「真空闲」语义不漂移 */
 const STREAM_IDLE_REARM_MS = 5000;
-/** 单个批改等请求的全局时间预算（含 failover / 等待） */
-const AI_TOTAL_BUDGET_MS = 90000;
+/** 单个批改等请求的全局时间预算（含 failover / 等待）。v0.2 P6：90s → 300s。
+ *  仅作为 callAI/callAIStreaming 未显式传 deadline 时的缺省值；批改链各阶段都显式传。 */
+const AI_TOTAL_BUDGET_MS = 300000;
 
 function sleep(ms: number): Promise<void> {
   return new Promise(r => setTimeout(r, ms));

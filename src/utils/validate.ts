@@ -178,6 +178,80 @@ export function shouldDeliverShadowB(sumA: number, sumBRaw: number): boolean {
   return sumA - sumBRaw >= 2 && sumBRaw < sumA;
 }
 
+// ============================================================
+// v0.2 P3：两发独立评分的合并与仲裁（用户 2026-12-04 拍板）
+// ============================================================
+
+/** 仲裁阈值：两发总分差 > 2 → 走权威评分（注意与 shouldDeliverShadowB 的 `>= 2` 语义不同，勿混用）。 */
+export const ARBITRATE_DIFF_THRESHOLD = 2;
+
+export interface TwoShotOutcome {
+  /** 差异 > 2 → 需要权威评分（本次不产出最终分） */
+  needsArbitration: boolean;
+  /** 差异 ≤ 2 时的最终分项（已含定调偏移）；needsArbitration 时为 null */
+  subscores: { content: number; language: number; organization: number } | null;
+  /** 两发总分差（审计用） */
+  diff: number;
+  /** 实际应用的定调偏移（0/1/2；审计用） */
+  appliedOffset: number;
+}
+
+/**
+ * 定调档位 → 偏移量（用户钦定取整规则）：
+ *   0 ~ 0.24 → 0；0.25 ~ 0.74 → 1；0.75 ~ 1 → 2
+ * 输入是「定调落在哪个相对位置」的归一化值 0..1。
+ */
+export function bandToOffset(normalized: number): number {
+  if (!Number.isFinite(normalized) || normalized < 0.25) return 0;
+  if (normalized < 0.75) return 1;
+  return 2;
+}
+
+/**
+ * 两发评分合并（用户钦定规则）：
+ *   差异 ≤ 2 → 最终分 = 两发低分 + 定调偏移（偏移不超过实际差值）
+ *   差异 > 2 → 交权威评分
+ *
+ * 「偏移不超过实际差值」是安全阀：定调说「这篇很好」最多只能把分数推到两发的高分那一个，
+ * 绝不能凭空加出两发都没给过的分（否则定调变成了独立加分项，绕过所有锚点与证据耦合）。
+ *
+ * @param strict  严格视角的分项分
+ * @param lenient 宽厚视角的分项分
+ * @param offset  定调映射出的偏移（0/1/2）
+ */
+export function mergeTwoShots(
+  strict: { content: number; language: number; organization: number },
+  lenient: { content: number; language: number; organization: number },
+  offset: number,
+): TwoShotOutcome {
+  const sumStrict = strict.content + strict.language + strict.organization;
+  const sumLenient = lenient.content + lenient.language + lenient.organization;
+  const diff = Math.abs(sumStrict - sumLenient);
+
+  if (diff > ARBITRATE_DIFF_THRESHOLD) {
+    return { needsArbitration: true, subscores: null, diff, appliedOffset: 0 };
+  }
+
+  // 逐维取低分 + 偏移（偏移不超过该维的实际差值）
+  const capped = Math.max(0, Math.min(2, Math.round(offset)));
+  let applied = 0;
+  const pick = (a: number, b: number): number => {
+    const lo = Math.min(a, b);
+    const gap = Math.abs(a - b);
+    const add = Math.min(capped, gap);
+    applied = Math.max(applied, add);
+    return lo + add;
+  };
+  const subscores = {
+    content: pick(strict.content, lenient.content),
+    language: pick(strict.language, lenient.language),
+    organization: pick(strict.organization, lenient.organization),
+  };
+  // appliedOffset 记**实际生效**的偏移（逐维取最大），不是请求的偏移——
+  // 否则审计会显示 2 而实际只加了 1（被差值截断），误导排查。
+  return { needsArbitration: false, subscores, diff, appliedOffset: applied };
+}
+
 /**
  * 分项分 × 证据耦合校验。subscores 应先过 clampSubscores（本函数只做证据层收敛）。
  * @param evidence   模型输出的 evidence 字段（{content,language,organization} 各为原文片段）

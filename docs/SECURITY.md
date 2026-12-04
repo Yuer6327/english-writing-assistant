@@ -28,7 +28,7 @@
 | 非法路径参数 | NaN/负数/超大/小数/十六进制/科学计数 | 全部 4xx，无 5xx |
 | SQL 注入 | UNION/条件探针走路径与表单 | 参数化挡下，无 5xx |
 | 存储型 XSS | 标题/题目/稿件注入 HTML | 服务端原样存储 + 前端全部 `escapeHtml` + CSP（无 `unsafe-inline` 脚本）双保险（渲染路径逐个核对过） |
-| AI 输出投毒 | mock 返回 HTML/越界分/50 条超长 issue | `sanitizeReview` 钳制 9/9/4、总分≤22、10 条封顶、长度截断 |
+| AI 输出投毒 | mock 返回 HTML/越界分/50 条超长 issue | `sanitizeReview` 钳制 8/8/4、总分≤20（注入命中 ≤7/≤7/≤3=17）、问题条数安全阀 50、长度截断（**v0.2 口径**；2026-10 本轮实测时为 9/9/4、≤22、10 条） |
 | 提示词注入 | 自定义提示词缺 `{essay}`、作文内嵌 `{essay}` 字面量 | 保存 400；`fillTemplate` 单遍替换不展开 |
 | BYOK 密钥泄漏 | status/billing/me 响应找明文 Key | 均不回吐；上游报错也只给分类文案 |
 | BYOK 端点滥用 | file:// / 带凭据 / 非 https / 超长 | 全部 400 |
@@ -146,11 +146,11 @@ node scripts/security/attack-billing.mjs   # billing 23 用例（:8789，需 --t
 - [P2] settle/release 退款 batch 缺 NOT EXISTS 守卫 × cron 补退 = 双退款竞态（实测复现余额凭空 +frozen）→ 与 expireHolds 同款守卫。
 - [P2] gift 日限 check-then-act 可并发打穿（实测 8 并发铸 150 credit）→ 守卫内联进资金 batch（原子）；/admin/recharge、/admin/balance/set、/admin/codes 全部强制 operator（此前账本可匿名入账，且 auth 扣减功能因缺 operator 实际坏损）。
 - [P2] 兑换码单批面值总额无上限（200×100万）→ 钉 1000 credit/批 + operator。
-- [P3] HOLD_TTL 5min == relay/longcat budgetMs 300s → 迟到 settle 白嫖 → TTL 提到 10min；webhook 口令不再回退 INTERNAL_TOKEN；孤儿补入加幂等守卫；hold 数值入参必须 number 类型；actualCostMicro 改 ceil（对齐"成本向上取整"口径）；settle/release 支持可选 userId 归属校验（essay 侧已传）；BYOK baseUrl 校验下沉 byok.set；0006 迁移为 llm:longcat 种 50/日保险丝。
+- [P3] HOLD_TTL 5min == relay/longcat budgetMs 300s → 迟到 settle 白嫖 → TTL 提到 10min（**v0.2 2026-12-04 再放宽到 40min**：各阶段独立预算后批改链最坏 ~32min，`HOLD_TTL` 必须 ≥ 链最坏时长，否则 Workflow 迟到 settle 时 hold 已过期、按 0 计费 = 白嫖；见跨仓 `Yuer6327-billing/src/wallet.ts: HOLD_TTL_MS = 40 * 60 * 1000`）；webhook 口令不再回退 INTERNAL_TOKEN；孤儿补入加幂等守卫；hold 数值入参必须 number 类型；actualCostMicro 改 ceil（对齐"成本向上取整"口径）；settle/release 支持可选 userId 归属校验（essay 侧已传）；BYOK baseUrl 校验下沉 byok.set；0006 迁移为 llm:longcat 种 50/日保险丝。
 
 **writing（应用面）**
 - [P1] 题目通道只有规则层：topic 进全部评分通道但语义检测/盲评/证据耦合均不覆盖 → 正文与题目语义检测并行；B 版本题目按合并 span redact；topic 语义命中 → 强制硬化（≤8/≤8/≤3）。
-- [P2] SSE 客户端断开不取消上游（断连白烧 ~6 次调用/次）→ c.req.raw.signal 经 AICallOpts.signal 桥接全部 AI fetch（批改/润色/OCR）。
+- [P2] SSE 客户端断开不取消上游（断连白烧 ~6 次调用/次）→ c.req.raw.signal 经 AICallOpts.signal 桥接全部 AI fetch（批改/润色/OCR）。**（v0.2 2026-12-04 已变）**：批改迁 Cloudflare Workflows，`POST /api/review-jobs` 返回 **202**、前端轮询 `GET /api/review-jobs/:id`；Workflow 内执行，客户端断开**不影响**上游（job 行是权威状态，`REVIEW_JOB_STALE_MS=40min` 的 cron/懒清扫兜底，"可离开、结果自动保存"成为真语义）。signal 桥接如今只覆盖仍在请求内的**润色/OCR**；批改侧不再注入 abort signal（`review-job.ts:251-253`）
 - [P2] `<topic>/<essay>` 数据区可被正文闭合逃逸 → neutralizeDataClosers 主链路统一中和。
 - [P2] 题图抽取 fail-open 后图内指令直达评分模型 → failed 时升级硬化（降级设防）。
 - [P3] 流式 usage 丢缓存拆分 → deepseek/relay 系统性多扣费（N=1 违约）→ 流式/非流式共用 parseUsage（hit/miss 双形状）；全文/片段润色改流式 + catalog 预算（75s 死线掐死 LongCat 思考）；noRetry 车道真正被 ai.ts 消费；HARDCODED_LANES 原型链（constructor）改 Object.hasOwn；getCatalog 形状校验防毒缓存；laneFromBody 对显式目录车道在 billing 抖动/停用时显式报错（不再静默降级扣免费次数）；evidence 重叠判定遍历全部命中位；规则窗口换行归一扫描；stripInvisible 补 VS 补充区/1D173/1BCA0；essays 图片 base64 字符集校验；admin limit 下限钳制；escapeHtml 补 '；takeover 迁移 user_flags（F3 标记不丢失）。
@@ -160,3 +160,18 @@ node scripts/security/attack-billing.mjs   # billing 23 用例（:8789，需 --t
 **接受风险（记录不修，路线图）**：共享 INTERNAL_TOKEN = 全站 BYOK 明文密钥单点（结构性，缓解方向 = 密钥不出 billing / per-caller 令牌）；游客 wg cookie 客户端自选（128-bit 熵 + guest:ip 日限兜底）；dev-session 常量测试令牌（双门禁 + 生产 404）；限流 per-isolate（Free plan 无 DO/WAF 配置，靠 CF 平台层）。
 
 **套件适配**：attack-billing.mjs 补 operator + cron 端点改 `/cdn-cgi/local/scheduled`（wrangler 4.x）。回归：billing 23/23 PASS；writing 37 用例重跑见下。
+
+## 八、v0.2 架构变更（2026-12-04，安全相关）
+
+本节只记与安全/计费边界相关的 v0.2 变化；注入防线的分层与残余风险以 [`docs/INJECTION.md`](./INJECTION.md) 为准。
+
+| 项 | v0.2 变化 | 安全语义 / 理由 |
+|---|---|---|
+| 批改执行模型 | SSE 心跳保活 → **Cloudflare Workflows** 三步（prepare / ai-chain / persist）；`POST /api/review-jobs` 返回 **202**，前端轮询 `GET /api/review-jobs/:id` | 客户端断开**不再影响**上游（"可离开，结果自动保存"）；job 行是权威状态；`REVIEW_JOB_STALE_MS=40min` 的 cron + GET 懒清扫兜底；`persist` 独立成步保证不重复 INSERT（`review-job.ts:5-16`、`workflows/review.ts`） |
+| 预清洗主路径 | agnes 第二意见 → **TypeSafe Jev 判定引擎**（`preclean.ts: preCleanChannelJev`），agnes 降级 | jev 只返回概率 → 「分段编号 + 逐段 `noul`」+ `validateVerbatimSpans` 逐字校验；待检正文放 `state` 不放 `instructions`/`criteria`；451 出口封锁 isolate 熔断；失败链 jev→agnes→fail-open，绝不拒评（`typesafe.ts:19-27/100/250`） |
+| 评分链 | 3 次独立采样 → 默认模板「三发评价 → 两发异质评分 → 差>2 仲裁 + jev 定调」；自定义模板保留 3 采样 | **注入语义未变**：`enforceEvidenceCoupling` 仍作用于两发评分与仲裁；`harden` 时聚合取 **min** + 分项硬顶 `7/7/3=17`；shadow B 裁决 `shouldDeliverShadowB` 仍为 `delta≥2`（封顶前原始分比较） |
+| 褒扬过滤 | `prompts.ts: stripPraiseFromProblems` 服务端丢弃褒扬条目（含评价 summary） | **非安全边界、是评分质量措施**：提示词禁令在 flash 级模型上无效（先扬后抑先验），褒扬混入评价会抬高定分；丢弃不影响证据耦合/硬顶 |
+| 超时与天花板 | `PHASE_BUDGET_MS` 各阶段独立预算 + `CHAIN_CEILING_MS=30min`；`AI_TIMEOUT_MS` 240s / `STREAM_IDLE_TIMEOUT_MS` 180s / `AI_TOTAL_BUDGET_MS` 300s | 旧「路由入口起算共享 deadline」会自掐慢模型；连带 5 处同步放宽：Workflow `ai-chain` step **32min**、`REVIEW_JOB_STALE_MS` **40min**、前端轮询 **40min**、`LOCK_TTL_MS` **40min**、billing `HOLD_TTL_MS` **40min**（跨仓）。`HOLD_TTL` 必须 ≥ 链最坏时长，否则迟到 settle 按 0 计费 = 白嫖 |
+| 分制 | **未变** | 常态 `8/8/4=20`、注入命中 `7/7/3=17`；`validate.ts: SUBSCORE_CAPS` / `INJECTION_SCORE_CAPS` |
+| LongCat | **2026-12-03 下线** | billing catalog 按 `LONGCAT_SUNSET_DAY='2026-12-03'`（北京日）日切停用：catalog 下发 `enabled:false`，hold/config 返回 409（`Yuer6327-billing/src/catalog.ts:319`）。注入防线不依赖 LongCat |
+| 任务阶段列 | `migrations/0016_review_jobs_stage.sql` 新增 `stage` | **纯观测字段**：不参与状态机/并发锁/settle/对账，写失败不阻塞批改（前端"评分员小人"动画信号源） |

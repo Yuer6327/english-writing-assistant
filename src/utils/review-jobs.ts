@@ -24,11 +24,41 @@ export interface ReviewJobRow {
   result_json: string | null;
   error: string | null;
   review_id: number | null;
+  /** v0.2 P2：批改阶段（纯观测，前端动画信号源；不参与状态机/锁/对账） */
+  stage: ReviewStage | null;
 }
 
-/** running 任务的超时兜底线：批改链最坏 ~13min（辅助 cap ~145s + 主调用 budgetMs 600s）+ 步开销，
- *  20min 之内必已完成或已 errored（工作流 run() 的 catch 会 finalize）；超线即视为引擎侧异常（卡死/丢实例）。 */
-export const REVIEW_JOB_STALE_MS = 20 * 60_000;
+/** 批改阶段（v0.2 P2）。前端「两位评分员小人思考」动画按它切换画面；
+ *  `arbitrating` = 两发评分差异 >2，喊第三位小人出场。 */
+export type ReviewStage =
+  | 'queued'        // 已入队，工作流未起跑
+  | 'detecting'     // 注入检测（jev 判定引擎 / agnes 回落）
+  | 'toning'        // 定调：jev 印象分
+  | 'evaluating'    // 三发分项独立评价（内容 / 语言 / 结构）
+  | 'scoring'       // 两发带评价的独立评分
+  | 'arbitrating'   // 差异 >2 → 权威评分（第三位小人）
+  | 'writing'       // 主调用：按定档写 basis / issues / 修改稿
+  | 'persisting';   // 结算 + 落库
+
+/**
+ * 写阶段（v0.2 P2）。**纯观测、绝不阻塞批改**：任何失败都吞掉只记日志——
+ * 动画信号丢了只是退回「无阶段」的旧体验，绝不能因此让批改失败或变慢。
+ * 不加 status 条件：stage 与状态机正交（running 行随时可写；终态行写了也无害）。
+ */
+export async function setReviewStage(env: Env, id: string, stage: ReviewStage): Promise<void> {
+  try {
+    await env.DB.prepare('UPDATE review_jobs SET stage = ?, updated_at = ? WHERE id = ?')
+      .bind(stage, Date.now(), id).run();
+  } catch (err) {
+    console.error(`[review-jobs] stage 写入失败（忽略，不影响批改）:`,
+      err instanceof Error ? err.message : err);
+  }
+}
+
+/** running 任务的超时兜底线：v0.2 P6 各阶段预算放宽后链最坏 ~32min（Workflow step timeout），
+ *  40min 之内必已完成或已 errored（工作流 run() 的 catch 会 finalize）；超线即视为引擎侧异常（卡死/丢实例）。
+ *  ⚠️ 必须 > Workflow ai-chain step timeout（32min），否则清扫会抢在链完成前把它标 failed。 */
+export const REVIEW_JOB_STALE_MS = 40 * 60_000;
 /** 已结束任务（含 result_json 大对象）的保留期：前端早已消费，48h 后修剪防表无限增长。 */
 export const REVIEW_JOB_PRUNE_MS = 48 * 3600_000;
 
@@ -78,7 +108,7 @@ export async function recoverToComplete(env: Env, id: string, resultJson: string
 export async function getReviewJob(env: Env, id: string, userId?: string): Promise<ReviewJobRow | null> {
   const row = await env.DB.prepare(
     `SELECT id, user_id, essay_id, draft_id, mode, lane, status, hold_id, hold_mode,
-            started_at, finished_at, result_json, error, review_id
+            started_at, finished_at, result_json, error, review_id, stage
      FROM review_jobs WHERE id = ?`,
   ).bind(id).first<ReviewJobRow>();
   if (!row) return null;

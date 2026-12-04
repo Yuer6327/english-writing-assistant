@@ -21,7 +21,7 @@
 
 面向上海高中生的英语作文批改教学网页应用。**不登录也能用**（游客试用），核心流程：
 
-0. **游客试用（未登录）**：每天 1 篇、最多 3 稿（一稿/二稿/三稿）、每稿只能成功批改 1 次（跨车道：LongCat 批过的稿免费通道也不再受理）；免费通道 3 次/日 + LongCat 体验档 1 次/日（独立限额，互不挤占）；OCR 仅百度通道；精修/润色/按模式自定义提示词/导出设置需登录。身份 = cookie `wg`（随机 32 hex，90 天），user_id 记为 `guest:<id>`；**登录后首次请求自动接管该设备的游客数据**
+0. **游客试用（未登录）**：每天 1 篇、最多 3 稿（一稿/二稿/三稿）、每稿只能成功批改 1 次（跨车道：LongCat 批过的稿免费通道也不再受理——**LongCat 车道已于 2026-12-03 下线，此跨车道语义仅对历史数据成立**）；免费通道 3 次/日（**LongCat 体验档 1 次/日已随 2026-12-03 车道下线停用**）；OCR 仅百度通道；精修/润色/按模式自定义提示词/导出设置需登录。身份 = cookie `wg`（随机 32 hex，90 天），user_id 记为 `guest:<id>`；**登录后首次请求自动接管该设备的游客数据**
 1. **新建作文**：题目文本 + 可选题目图片（图画/图表作文），题型 v1 仅 `sh-gaokao-essay`（上海高考大作文，内容 10 + 语言 10 + 结构 5 = 25 分，200-500 词）
 2. **写稿件**：拍照/上传手写稿 → OCR（默认大模型视觉逐字转写 + 书写质量分；可切百度 OCR）→ **可编辑确认页**（保留学生原始错误）→ 保存；或直接输入
 3. **批改**：按生效提示词（`essays.custom_prompt` > `prompt_templates`（按 user+**genre**）> `src/utils/prompts.ts` 内置默认）调用 LLM → 结构化 JSON → 前端渲染分数卡 + 原文错误高亮（quote substring / 空白归一定位）+ 诊断 + 修改全文（**粗体**升级点）+ 建议
@@ -40,7 +40,7 @@
   LongCat 次数、IP 兜底与 billing 标签组档位全部来自这张表，管理员在 `/admin` 页可视化修改（`src/utils/config-store.ts`，
   isolate 缓存 60s）。代码里的 `DEFAULT_QUOTA_CONFIG` 只是缺行/坏 JSON 时的回落值——**不要再把数字硬编码回 quota.ts**，
   错误文案里的数字也必须取自配置。
-- 默认档位：登录用户免费通道 10 次/日；游客免费通道 3 次/日（= 每天一篇 × 一稿二稿三稿，每稿一次）。**游客 LongCat 体验档默认 1 次/日**（kind='longcat' 独立计数，不占 3 次；次数来自 quota_config，并发双花由 0008 的「游客每稿一条 review/longcat 计数」部分唯一索引 + 路由层先插后验收敛）。付费档（DeepSeek/credit）、LongCat 限时免费档（登录用户）与自备 Key **不占次数**。
+- 默认档位：登录用户免费通道 10 次/日；游客免费通道 3 次/日（= 每天一篇 × 一稿二稿三稿，每稿一次）。**游客 LongCat 体验档默认 1 次/日**（kind='longcat' 独立计数，不占 3 次；次数来自 quota_config，并发双花由 0008 的「游客每稿一条 review/longcat 计数」部分唯一索引 + 路由层先插后验收敛；**LongCat 车道 2026-12-03 已下线——额度/索引逻辑代码保留、车道不可用，catalog 的 `isServiceEnabled` 按 `LONGCAT_SUNSET_DAY` 日切停用，hold/config 返回 409 `model_disabled`**）。付费档（DeepSeek/credit）、LongCat 限时免费档（登录用户）与自备 Key **不占次数**。
 - 标签组档位：登录用户命中的 billing 标签组（`user_group_members`）可覆盖每日批改上限，取 `max(member 默认, 命中组)`；游客不适用。
 - 「哪些车道算免费次数」不再枚举车道名：由 catalog 条目的 `tier !== 'paid'` 决定（`countsAsFree`），游客车道白名单由 `guestAllowed` 决定。
 - 免费档调 `billing.hold` 必须带 `skipQuota: true`：billing 已删除 writing 的 LLM 次数规则（`Yuer6327-billing/migrations/0002_quota_handoff.sql`），不带该参数会走「无价服务额度用尽 → 409」分支。
@@ -88,13 +88,21 @@
 │   │   ├── config-store.ts    # ★ 运行时配置：quota_config（游客/登录/标签组档位）+ platformInfo
 │   │   │                      #   60s isolate 缓存；管理写后本实例立即失效
 │   │   ├── ai.ts              # ★ callAI 调用层：多端点 failover、response_format 回退、
-│   │   │                      #   40s 单次超时 + 90s 总预算、extractJSON 容错、friendlyAIError 中文化
-│   │   ├── prompts.ts         # ★ 全部提示词：上海高考大作文默认模板（用户框架）、
-│   │   │                      #   VLM 手写转写、片段精修、全文润色 + fillTemplate/getEffectivePrompt
+│   │   │                      #   240s 单次超时 / 180s 流式空闲超时 / 300s 总预算（v0.2 P6 放宽）、extractJSON 容错、friendlyAIError 中文化
+│   │   ├── prompts.ts         # ★ 全部提示词：GRADER_HEADER 评分族共享前缀、上海高考大作文默认模板、
+│   │   │                      #   v0.2 分项评价（EVALUATE_*）/两发评分（SCORE_WITH_EVAL）/仲裁（buildScoreArbitrateUser）、
+│   │   │                      #   stripPraiseFromProblems 褒扬过滤、VLM 转写/精修/润色 + fillTemplate/getEffectivePrompt
 │   │   ├── validate.ts        # ★ AI 结果校验净化：safeScore 收敛、quote 命中原文、
-│   │   │                      #   加分规则强制（内容+语言<15 → 结构≤3）、数组封顶
-│   │   ├── api-config.ts      # getUserApiKey（主模型）/ getVisionConfig（视觉优先级解析）
+│   │   │                      #   加分规则强制（内容+语言<15 → 结构≤3）、数组封顶、
+│   │   │                      #   SUBSCORE_CAPS 8/8/4、INJECTION_SCORE_CAPS 7/7/3、mergeTwoShots/bandToOffset/ARBITRATE_DIFF_THRESHOLD
+│   │   ├── typesafe.ts        # ★ jev（TypeSafe System One）判定引擎适配层：callTypeSafe/detectInjectionSegments/toneEssay（v0.2 P1）
+│   │   ├── preclean.ts        # 预清洗：preCleanChannelJev（主）→ preCleanChannel（agnes 回落）
+│   │   ├── review-jobs.ts     # ★ 批改任务账本 + ReviewStage 枚举 + setReviewStage + REVIEW_JOB_STALE_MS
+│   │   ├── injection.ts       # 注入三层：规则族扫描 / datamark / span 合并（改规则必跑 npm run inj:test）
+│   │   ├── api-config.ts      # getUserApiKey（主模型）/ getVisionConfig（视觉优先级解析）/ resolveLane
 │   │   ├── jwt.ts / rate-limit.ts / baidu-ocr.ts   # 照抄兄弟项目（crypto.ts 已退役：BYOK 迁 billing 后零引用）
+│   ├── services/review-job.ts # ★ v0.2 评分链主体：prepare/ai-chain/persist 三步 + 阶段预算 + 四阶段新链
+│   ├── workflows/review.ts    # ★ ReviewWorkflow：三步编排（ai-chain step timeout 32min）
 │   └── sample/seed.ts         # 注册预置示例作文（与 AI 输出同构的烘焙数据）
 └── public/
     ├── index.html + js/index.js       # 作文列表 + 新建（图片压缩上传）
@@ -119,25 +127,52 @@
 - `users` / ~~`api_keys`~~（BYOK 已迁 billing；该表零读写点，**迁移 0015 已删除**，`src/utils/crypto.ts` 同批退役）
 - `essays`：title, genre, topic_text, topic_images(JSON data URL), custom_prompt（user_id 可为 `guest:<id>`）
 - `drafts`：essay_id, version（1=一稿，删除中间稿不重排）, text, source(photo/text/polish), word_count, handwriting_score, ~~ocr_images~~（**2026-11-28 退役**：照片零读取点，迁移 0010 清空、服务端停写）, content_key（**0012 起**：非空=种子骨架行，正文在 `src/sample/seed-content.ts` 常量；用户编辑即 copy-on-write 置 NULL）
-- `reviews`：draft_id, result(JSON=ReviewResult，种子行为 `{"__seed_ref":key}` 哨兵), score（**0009 起独立列**：列表 latest_score 读它，与 JSON 解耦）, model, **reviewed_text（与稿件正文逐字节一致时存 NULL——改稿时由 PUT /drafts/:id 回填改前正文，驱动「稿件已修改」提示）**, meta, content_key, created_at
-- `review_jobs`（**0014，P2**）：批改任务账本 = 跨 isolate 并发锁（user_id 部分唯一索引）+ 任务状态机（running→complete/failed/canceled）+ result_json（complete 响应体，48h 修剪）；id 同时是 Workflow instance id
+- `reviews`：draft_id, result(JSON=ReviewResult，种子行为 `{"__seed_ref":key}` 哨兵), score（**0009 起独立列**：列表 latest_score 读它，与 JSON 解耦）, model, **reviewed_text（与稿件正文逐字节一致时存 NULL——改稿时由 PUT /drafts/:id 回填改前正文，驱动「稿件已修改」提示）**, meta, content_key, created_at（**v0.2：`meta` 内含 `chain_v2`/`tone_offset`/`two_shot_diff`/`arbitrated`/`evaluation_dims`/`eval_failed_dims` 审计字段；⚠️ 详情 API 的 SELECT 不含 `meta` 列，要看这些字段必须直查 D1**）
+- `review_jobs`（**0014，P2**）：批改任务账本 = 跨 isolate 并发锁（user_id 部分唯一索引）+ 任务状态机（running→complete/failed/canceled）+ result_json（complete 响应体，48h 修剪）；id 同时是 Workflow instance id。**`stage` 列（0016，v0.2 P2）是纯观测字段**（前端小人动画信号源），写失败只记日志绝不阻塞批改，不参与状态机/并发锁/对账
 - `polishes`：mode(fragment/full), fragment, instruction, result（**2026-11-28 起只写摘要 JSON**：完整结果只在当次 HTTP 响应，行内从不被读回）
 - `prompt_templates`：PRIMARY KEY(user_id, **genre**) —— 每个模式一行、独立保存与恢复；内置默认在代码里
-- `quota_events`（0002）：user_id, day(北京日期), kind(review/ocr/longcat), essay_id, draft_id —— **成功**才写一行，额度状态/门禁都由它算
+- `quota_events`（0002）：user_id, day(北京日期), kind(review/ocr/longcat), essay_id, draft_id —— **成功**才写一行，额度状态/门禁都由它算（**longcat 车道已下线，kind 取值与索引逻辑保留**）
 - `system_settings`（0007）：key/value JSON —— 目前只有 `quota_config`（额度数值单源，管理员在 `/admin` 改；60s isolate 缓存）
 - `admin_audit`（0007）：actor/action/target/before/after —— 配置面变更溯源（与 billing 的 `catalog_audit` 同构）
 
 ## AI 调用约定（改代码前必读）
 
-- **双通道**：平台车道（默认 = catalog `default_lane`，当前 InternAI DeepSeek V4.1 Flash；端点/密钥/显示名全部由 billing 目录单源下发）/ BYOK（用户 Key+端点+模型）。`agnes` 是独立可选车道（`AGNES_BASE_URLS` 双端点 failover，`agnes-3.0-flash` **原生支持图像 URL 输入**），同时承担预清洗/盲评等辅助调用。未显式选择车道时：平台默认是 `free` 且用户已配 BYOK → `byok`，否则按平台默认。
+- **双通道**：平台车道（默认 = catalog `default_lane`，当前 InternAI DeepSeek V4.1 Flash；端点/密钥/显示名全部由 billing 目录单源下发）/ BYOK（用户 Key+端点+模型）。`agnes` 是独立可选车道（`AGNES_BASE_URLS` 双端点 failover，`agnes-3.0-flash` **原生支持图像 URL 输入**），同时承担预清洗的 agnes 回落与 B 版盲评等辅助调用。未显式选择车道时：平台默认是 `free` 且用户已配 BYOK → `byok`，否则按平台默认。
+- **jev 判定引擎（v0.2）**：`jev`（TypeSafe System One）是**判定引擎而非 chat 模型**，专有协议、不能复用 `callAI/callAIStreaming`；承担预清洗（注入分段判定）与定调（印象分），细节见下「批改评分链（v0.2）」。
 - **限流**：`aiRateLimit` 中间件（18 RPM/人）+ `agnesGlobalRateHit()` 全局桶（按 catalog `provider === 'agnes'` 判定，含自定义服务）；1015（Cloudflare 挡端点）按 retry-after 排班，预算内（≤12s）就地等，超预算快速失败回传秒数。
 - **图片**：客户端 `compressImageFile`（长边≤1600、≤300KB/张、≤3 张）→ data URL；服务端 `validImages` 复验。
-- **批改调用**：题目带图时走 `getVisionConfig` + contentParts（text + images）；调用后 `sanitizeReview` 校验，失败附错误信息**严格重试一次**，仍失败 502 带 details。
+- **批改调用**：题目带图时走 `getVisionConfig` + contentParts（text + images）；默认模板走 v0.2 四阶段评分链、自定义模板走旧的 3 采样（见下「批改评分链（v0.2）」）。调用后 `sanitizeReview` 校验，失败附错误信息**严格重试一次**，仍失败 502 带 details。
 - **额度与计费**：批改前 `checkReviewGate`（免费档才判次数）；成功结果与 `quota_events` 计次必须同一 `DB.batch` 事务提交，游客同稿由唯一索引拦住并发重复。`billing.hold` 对免费档传 `skipQuota: true`（付费档照常预扣）。重试/失败的中间成本不计次。
 - **免费/付费车道的判定口径（2026-11-27 起）**：不看车道名，看 catalog 条目的 `tier` / `price`——`countsAsFree = tier !== 'paid'`（决定计次/`skipQuota`），0 元车道 = `price === null`（决定 hold 是否 fire-and-forget）。游客可选车道 = `guestAllowed === true`。新增车道只改 billing，本仓不得再枚举车道名。
 - **默认模型 / 免费模型**：`defaultLane()` 读 billing `default_lane` 并校验车道仍存在（切换免费模型会让旧服务失去 lane，必须回落 `'free'`）；`free_service_id` 在 billing 侧把目标服务归一为 `lane='free'`，本仓 `resolveLane('free')` 无需感知具体服务商。
 - **响应格式**：`response_format: json_object`，Agnes 模型自动跳过（不支持该参数，失败一次后缓存跳过）。
 - **提示词占位符**：`{topic} {essay} {word_count} {previous_feedback}`，`fillTemplate` 替换；`{essay}` 为必填项（保存模板时强校验）。
+
+## 批改评分链（v0.2，2026-12-04）
+
+批改是 **202 + 轮询，不是 SSE**：`POST /drafts/:id/review` 返回 `202 {job_id, started_at}`（`routes/essays.ts:708`；旧 SSE 心跳随 2026-11-28 Workflows 迁移下线），前端轮询 `GET /api/review-jobs/:id`（`routes/essays.ts:712-758`），响应 `{status, started_at, elapsed_ms, essay_id, draft_id, stage, body, error}`；轮询间隔 3s 起、按 lane 分 fast/slow 档（`essay.js:1047`）。工作流三步 prepare/ai-chain/persist 见 `services/review-job.ts`，`workflows/review.ts` 编排。
+
+**默认模板走新四阶段链**（`promptSource === 'default'` 是天然灰度开关；自定义/用户模板仍走旧的「3 采样取中位数」`services/review-job.ts:772-805`）：
+
+1. **定调（jev 印象分）** `review-job.ts:608-640`：`toneEssay` 出 0..1 印象分 + argumentation 布尔；`bandToOffset` 映射偏移 0/1/2（0~0.24→0 / 0.25~0.74→1 / 0.75~1→2，`validate.ts:204`）。jev 不可用 → 默认中档 1。
+2. **三发分项独立评价**（内容/语言/结构各自发，只挑毛病不打分）`review-job.ts:642-682`：`EVALUATE_*_SYSTEM_PROMPT` + `buildEvaluateUser`。
+3. **两发异质独立评分**（严格 temp 0.2 / 宽厚 temp 0.6）`review-job.ts:684-717`：`SCORE_WITH_EVAL_SYSTEM_PROMPT`（= `SCORE_ONLY_SYSTEM_PROMPT`）+ `buildScoreWithEvalUser` + `SCORE_STRICT_NOTE`/`SCORE_LENIENT_NOTE`。**故意异质**——否则反聚簇条款会把分差系统性压到 0-1、仲裁永不触发、第三位小人成摆设。
+4. **差异 >2 走权威评分**（`ARBITRATE_DIFF_THRESHOLD=2`，跟用户所选车道，`buildScoreArbitrateUser`，不得取中间值）`review-job.ts:719-771`；≤2 则 `mergeTwoShots` = 两发逐维取低 + 定调偏移（偏移不超过实际差值，`validate.ts:222`）。
+5. 主调用按定档写 basis/issues/修改稿 `review-job.ts:885-932`。
+
+**jev（TypeSafe）接入约束**：判定引擎非 chat 模型，**不能复用 `ai.ts` 的 `callAI`/`callAIStreaming`**——专有协议 `POST /v1/systemone`，请求体 `{model, state, questions}`；question 必须带 `type` 判别字段（`{"type":"noul"|"choice"|"score", ...}`，真机 2026-12-04 实测缺则 422 `union_tag_not_found`），noul 必带 criteria/instructions。适配层 `utils/typesafe.ts`（`callTypeSafe`/`detectInjectionSegments`/`toneEssay`/`toAIUsage`）。billing catalog 条目 `decision:jev`（`protocol:'systemone'`、`hidden:true` 不下发用户、`kind:'llm'` 必须保持否则 `validFree` 判非法）。**CN 出口返回 451 地区封锁**（Workers 出口实测 200 正常），已加 isolate 级熔断（`regionBlocked`，`typesafe.ts:98-105/156-162`）；预清洗 jev 主、agnes 回落（`utils/preclean.ts:73`）。
+
+**分制口径（v0.2，别改回去）**：模型侧 8/8/4 = 20 封顶（`SUBSCORE_CAPS`，`validate.ts:50`），注入命中 7/7/3 = 17（`INJECTION_SCORE_CAPS`，`validate.ts:107`）；前端展示改 10/10/5 = 25（分母改、数值不改、不加悬停说明，`essay.js:1255-1280`）。`essay.js:1280` 的「系统内满分」徽章条件是 `score >= 21`——当前不可达（满分才 20），是已知待定项，**不是 bug、别"修"**。
+
+**褒扬过滤**：提示词正面要求「只挑毛病」+ 缺点类型扫描清单 + 褒扬词黑名单，服务端 `stripPraiseFromProblems` 兜底（纯禁令在 flash 级模型上已证明无效，`prompts.ts:410`）。`formatEval` 全被过滤光时返回「本维度未发现实质问题」占位（不能返回空串，否则该维度静默消失、评分发少看一维，`review-job.ts:590-606`）；失败维度记 `eval_failed_dims`。
+
+**阶段观测**：`review_jobs.stage`（迁移 0016）是纯观测字段（前端小人动画信号源，`essay.js:930-939` RV_STAGES / `rvStageRender`），写失败只记日志绝不阻塞批改（`review-jobs.ts:48`），不参与状态机/并发锁/对账。
+
+**时长预算（v0.2 P6 全面放宽）**：每阶段独立预算 `PHASE_BUDGET_MS`（题图 90s / 检测 60s×2 / 定调 45s / 评价 180s / 评分 180s / 仲裁 180s / 盲评 180s），`phaseDeadline()` 从各自发起时刻起算，总天花板 `CHAIN_CEILING_MS = 30min`（`review-job.ts:264-283`）。连带放宽 5 处天花板：Workflow `ai-chain` step timeout 32min（`workflows/review.ts:58-61`）、`REVIEW_JOB_STALE_MS` 40min（`review-jobs.ts:61`）、前端 `POLL_CAP_MS` 40min（`essay.js:1155`）、`inflight.ts LOCK_TTL_MS` 40min（`inflight.ts:12`）、**billing `wallet.ts HOLD_TTL_MS` 40min（跨仓，改一个必须同步改另一个）**。
+
+**新链审计字段**：`reviews.meta` 有 `chain_v2` / `tone_offset` / `two_shot_diff` / `arbitrated` / `evaluation_dims` / `eval_failed_dims`（`review-job.ts:1128-1147`）。⚠️ **详情 API 的 SELECT 不含 `meta` 列**（既有设计，前端不消费），要看这些字段必须直查 D1。
+
+**测试脚本（v0.2）**：`scripts/typesafe-smoke.mjs`（jev 契约冒烟，需 `HTTPS_PROXY` 走非 CN 出口）、`scripts/v02-chain-live.mjs`（新链本地复现，需有效 `INTERNAI_API_KEY`、真实烧 token 不进 CI）、`scripts/review-guard-test.mjs`（新增两发合并/定调取整 + 褒扬过滤断言，进 CI）。
 
 ## 前端约定（swup SPA）
 
@@ -171,7 +206,7 @@
 
 ### 版本参数卫生
 
-静态文件内容变了 → **装载它的 URL/ import 说明符的 `?v=` 必须同步 bump**（否则回访浏览器的旧副本 import 旧 api.js URL → 同一模块双实例化 → sessionCache 分裂/游客 wg cookie 双发）。当前台账（2026-11-29）：api.js/index/settings/admin/auth/swup/export/pdf-report/word-report = `20261128b`；essay.js = `20261129e`（手机端胶囊词数缀/轮询回前台补拍）；style.css = `20261129a`（手机端适配基础改动）；mobile.css/mobile.js = `20261129d`（安装横幅：Web Share API 拉起系统共享面板 + 模糊遮罩 + 精简文案）；silk.js 保持 `20261121a`，theme.js 保持 `20261027c`。改 api.js 时必须全量 grep 它的 import 说明符（9 处）。
+静态文件内容变了 → **装载它的 URL/ import 说明符的 `?v=` 必须同步 bump**（否则回访浏览器的旧副本 import 旧 api.js URL → 同一模块双实例化 → sessionCache 分裂/游客 wg cookie 双发）。当前台账（2026-12-04）：api.js/index/settings/admin/auth/swup/export/pdf-report/word-report = `20261128b`；essay.js = `20261204c`（v0.2 批改阶段小人动画 / 评分分歧横幅）；style.css = `20261204a`（.rv-stage/.rv-pawn 小人动画）；mobile.css = `20261204a`（小人动画手机适配）；mobile.js = `20261129d`（安装横幅：Web Share API 拉起系统共享面板 + 模糊遮罩 + 精简文案）；silk.js 保持 `20261121a`，theme.js 保持 `20261027c`。改 api.js 时必须全量 grep 它的 import 说明符（9 处）。
 
 ## 安全约定（改代码前必读）
 
@@ -244,16 +279,16 @@ curl -H "Cookie: s=test-cookie-1" http://127.0.0.1:8788/api/essays
 1. `src/utils/prompts.ts`：`GENRES` 注册（label/total/desc）+ `DEFAULT_PROMPTS[genre]` 模板
 2. 迁移无需改（genre 是自由字符串）；前端 `index.html` 下拉框加 option
 3. 提示词 UI **无需再改**：设置页的模式下拉与工作台的「存为该模式模板」都按 `GENRES` 自动长出条目，各模式独立保存、互不覆盖
-4. `validate.ts` 的 subscores 区间目前按 10/10/5 硬编码——**新题型分制不同需要参数化**（从 GENRES 取 total/结构满分）
+4. `validate.ts` 的 `SUBSCORE_CAPS` 目前按 8/8/4（模型侧封顶，前端另按 10/10/5 展示）硬编码——**新题型分制不同需要参数化**（从 GENRES 取 total/结构满分）
 
 ## 已知取舍
 
-- **批改已迁 Cloudflare Workflows（2026-11-28 P2）**：POST 提交即 202 {job_id}，AI 链在工作流内异步执行（三步：prepare/ai-chain/persist，见 `src/services/review-job.ts`），前端轮询 `GET /api/review-jobs/:id`（3s）；断开连接不再取消批改——「可离开，结果会自动保存」是真语义；卡死由 */5min cron 清扫兜底。并发锁在 `review_jobs` 表（跨 isolate），润色/精修/OCR 仍是请求内联流式（进程内 Map 锁 + 与在飞批改互斥）。车道预算 catalog `budgetMs` 单源下发（internai/deepseek/longcat 600s，缺省 600s），主调用预算锚定发起时刻。
+- **批改已迁 Cloudflare Workflows（2026-11-28 P2；v0.2 评分链重写 2026-12-04）**：POST 提交即 202 {job_id}，AI 链在工作流内异步执行（三步：prepare/ai-chain/persist，见 `src/services/review-job.ts`），前端轮询 `GET /api/review-jobs/:id`（不是 SSE，3s 起按 lane 分档）；断开连接不再取消批改——「可离开，结果会自动保存」是真语义；卡死由 */5min cron 清扫 + GET 懒清扫兜底（`REVIEW_JOB_STALE_MS` 40min）。并发锁在 `review_jobs` 表（跨 isolate），润色/精修/OCR 仍是请求内联流式（进程内 Map 锁 + 与在飞批改互斥）。评分链四阶段与阶段预算见上「批改评分链（v0.2）」；主调用预算取 catalog `budgetMs` 与链天花板 `CHAIN_CEILING_MS` 的较小者。
 - 图片以 data URL 存 D1 文本列（≤3 张×300KB，个人工具规模够用）。**扩容方向限定为「在 D1 内压缩」**——前端重编码（WebP）、内容寻址去重、base64→BLOB——**不迁移到外部存储**（R2 需绑信用卡，2026-11-28 用户明确排除）；D1 单库硬上限是 500 MB（Free），不是 5 GB。详见 [`docs/RESOURCE-AUDIT-2026-11-28.md`](docs/RESOURCE-AUDIT-2026-11-28.md)
 - 删除中间稿件后 version 出现空号，Tab 按剩余 version 展示（不重排，保持批改记录引用稳定）
 
 ## 运维须知
 
 - 封禁/登出的生效延迟 ≤60s：会话校验结果在 isolate 内存缓存 60s（TTL 内旧登录态仍可见），到期自动生效，无需手动清缓存
-- SSE 断开的取消路径（client signal → 上游 AI 取消 → hold release）本地 workerd 验证不了——wrangler dev 不对客户端断开触发 request.signal，需生产抽测（观察 holds 是否残留、账实是否一致；残留由 cron 过期释放兜底）
-- 游客 LongCat 的 IP 多样性兜底依赖 Cloudflare 边缘强制覆写 CF-Connecting-IP：本地/自建反代环境下该头可被客户端伪造，线上防护前提是流量确实经 CF 边缘进入
+- 批改是 202+轮询（**不再是 SSE**）：客户端断开不取消上游调用，单笔白烧上界 = 一次链的 token，放弃场景由 cron 清扫兜底。旧 SSE 断开取消路径（client signal → 上游 AI 取消 → hold release）已随 2026-11-28 Workflows 迁移移除。
+- 游客 IP 多样性兜底（现用于免费通道，LongCat 车道已下线）依赖 Cloudflare 边缘强制覆写 CF-Connecting-IP：本地/自建反代环境下该头可被客户端伪造，线上防护前提是流量确实经 CF 边缘进入

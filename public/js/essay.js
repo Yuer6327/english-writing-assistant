@@ -863,6 +863,8 @@ async function runReview(e) {
   reviewLane = lane;   // 记忆本次选择（内存）
   busyButton(btn, '批改中', '可离开，结果会自动保存');
   const markerKey = `pending-review:${d.id}`;
+  // v0.2 P2：立刻挂出「就位」画面（不等首轮轮询，3s 后才有 stage）
+  try { rvStageRender('queued', null); } catch { /* 动画异常不阻断批改 */ }
   try {
     localStorage.setItem(markerKey, JSON.stringify({ started_at: Date.now(), previous_review_id: latestReview(d)?.id ?? null, essayId }));
     // P2（2026-11-28）：批改跑在 Cloudflare Workflow 里——提交即 202，前端轮询任务状态。
@@ -906,6 +908,7 @@ async function runReview(e) {
     await finishReview(r.body, gen, d.id, essayId, lane, {});
   } catch (err) {
     if (gen !== generation) return;
+    try { rvStageTeardown(); } catch { /* 忽略 */ }
     if (!handleBillingError(err))     toast(err.message, 'error');
     idleButton(btn);
     setPanelControlsLocked(btn, false);
@@ -915,6 +918,124 @@ async function runReview(e) {
     // 用户切 Tab 触发过重新渲染时，恢复新按钮；旧按钮已由 catch/reload 处理
     if (gen === generation && !btn.isConnected && activeDraftId === d.id) renderDraftPanel();
   }
+}
+
+// ── 批改进行中：两位评分员小人（v0.2 P2）──
+// 信号源 = 后端 review_jobs.stage（GET /api/review-jobs/:id 透出）。
+// stage 缺失（迁移未跑 / 写入失败 / 旧任务）→ 静默不展示，绝不报错（动画是加分项，不能挡批改）。
+// 打字机内容复用批改完成后的 basis 字段，不新增流式通道（后端 callAIStreaming 的增量在
+// Workflow 内被消费、未透出 HTTP 层；你 2026-12-04 拍板走「状态动画 + 评价要点逐条打字机」）。
+
+/** 阶段 → 画面。dots: 进度点位数（当前位高亮）。 */
+const RV_STAGES = {
+  queued:      { label: '两位评分员就位', dots: 0, mode: 'idle' },
+  detecting:   { label: '正在检查文中的评分指令', dots: 0, mode: 'idle' },
+  toning:      { label: '第一位评分员通读全文，形成第一印象', dots: 1, mode: 'think', who: [1] },
+  evaluating:  { label: '两位评分员分项评价：内容 · 语言 · 结构', dots: 2, mode: 'think', who: [1, 2] },
+  scoring:     { label: '两位评分员各自独立评分', dots: 3, mode: 'score', who: [1, 2] },
+  arbitrating: { label: '两位意见差异较大，请第三位评分员裁决', dots: 4, mode: 'referee' },
+  writing:     { label: '按定档撰写批注与修改稿', dots: 5, mode: 'think', who: [1, 2] },
+  persisting:  { label: '正在保存结果', dots: 5, mode: 'idle' },
+};
+
+/** 国际象棋小兵（内联 SVG，不用 Unicode ♟：部分平台渲染成彩色 emoji） */
+const PAWN_SVG = '<svg viewBox="0 0 34 44" aria-hidden="true">'
+  + '<path class="rv-pawn-body" d="M17 2a5.5 5.5 0 1 1 0 11 5.5 5.5 0 0 1 0-11zm-6 13h12c0 5-2.5 8-3.5 11h5.5c0 3-1.5 5-2.5 7H11.5c-1-2-2.5-4-2.5-7h5.5C13.5 23 11 20 11 15zm-5 31h22c1.1 0 2 .9 2 2v2H4v-2c0-1.1.9-2 2-2z"/>'
+  + '</svg>';
+
+let rvStageEl = null;      // #wb-review-stage 容器
+let rvStageKey = '';       // 当前已渲染的 stage（避免重复重绘打断动画）
+let rvTypeTimer = null;    // 打字机定时器
+
+function rvStageTeardown() {
+  if (rvTypeTimer) { clearInterval(rvTypeTimer); rvTypeTimer = null; }
+  rvStageKey = '';
+  if (rvStageEl) { rvStageEl.remove(); rvStageEl = null; }
+}
+
+/** 打字机：把文本逐字打进气泡（reduced-motion 直接全量显示） */
+function rvTypeInto(node, text) {
+  if (!node) return;
+  if (reducedMotion.matches || !text) { node.textContent = text || ''; return; }
+  let i = 0;
+  node.textContent = '';
+  const caret = document.createElement('span');
+  caret.className = 'rv-caret';
+  node.appendChild(caret);
+  if (rvTypeTimer) clearInterval(rvTypeTimer);
+  rvTypeTimer = setInterval(() => {
+    i += 2;
+    node.textContent = text.slice(0, i);
+    if (i >= text.length) {
+      clearInterval(rvTypeTimer);
+      rvTypeTimer = null;
+    } else {
+      node.appendChild(caret);
+    }
+  }, 34);
+}
+
+/**
+ * 渲染/更新阶段面板。stage 为 null/undefined → 拆除面板（退回无动画的旧体验）。
+ * basis 可选：批改完成后才有值；批改中为空，气泡留白。
+ */
+function rvStageRender(stage, basis) {
+  const host = document.getElementById('wb-review');
+  if (!host) return;
+  const cfg = stage ? RV_STAGES[stage] : null;
+  if (!cfg) { rvStageTeardown(); return; }
+
+  if (!rvStageEl || !rvStageEl.isConnected) {
+    rvStageEl = document.createElement('div');
+    rvStageEl.className = 'rv-stage';
+    rvStageEl.id = 'rv-stage-panel';
+    rvStageEl.setAttribute('role', 'status');
+    rvStageEl.setAttribute('aria-live', 'polite');
+    // 插在批改结果区顶部（无结果时 #wb-review 是空的，插进去即唯一内容）
+    host.prepend(rvStageEl);
+    rvStageKey = '';
+  }
+  if (rvStageKey === stage) return;   // 同一阶段不重绘（否则会打断进行中的 CSS 动画）
+  rvStageKey = stage;
+
+  const pawns = [1, 2].map(n => {
+    const active = cfg.who?.includes(n);
+    const cls = ['rv-pawn'];
+    if (cfg.mode === 'idle') cls.push('is-idle');
+    else if (active) cls.push('is-active', cfg.mode === 'score' ? 'is-scoring' : 'is-thinking');
+    else cls.push('is-idle');
+    return `<div class="${cls.join(' ')}">`
+      + `<div class="rv-bubble" data-pawn="${n}"></div>`
+      + PAWN_SVG
+      + `<div class="rv-pawn-name">评分员 ${n === 1 ? 'A' : 'B'}</div>`
+      + '</div>';
+  }).join('');
+  const referee = cfg.mode === 'referee'
+    ? '<div class="rv-pawn is-active is-referee">'
+      + '<div class="rv-bubble" data-pawn="3"></div>'
+      + PAWN_SVG
+      + '<div class="rv-pawn-name">主审</div>'
+      + '</div>'
+    : '';
+  const dots = cfg.dots > 0
+    ? '<span class="rv-stage-dots" aria-hidden="true">'
+      + [1, 2, 3, 4, 5].map(i => `<i class="${i <= cfg.dots ? 'on' : ''}"></i>`).join('')
+      + '</span>'
+    : '';
+
+  rvStageEl.innerHTML = `<div class="rv-stage-row">${pawns}${referee}</div>`
+    + `<div class="rv-stage-label">${cfg.label}${dots}</div>`;
+
+  // 评价要点打字机：只有拿到 basis 才打（批改中通常为空 → 气泡留白）
+  if (basis) {
+    rvTypeInto(rvStageEl.querySelector('[data-pawn="1"]'), basis.content || basis.language || '');
+    rvTypeInto(rvStageEl.querySelector('[data-pawn="2"]'), basis.language || basis.content || '');
+  }
+}
+
+/** 轮询拿到 stage 时调用（renderReview 会覆盖 #wb-review，所以每次轮询都要重挂） */
+function rvStageSync(stage) {
+  rvStageRender(stage, null);
 }
 
 // ── 轮询节奏（2026-11-29 与批改链耗时结构对齐，省免费档请求额度）──
@@ -1029,7 +1150,9 @@ function startElapsedCounter(btn, suffix) {
 async function pollReviewJob(jobId, gen, counter, lane) {
   const startedAt = Date.now();
   const schedule = POLL_SCHEDULES[lane === 'free' || lane === 'longcat' ? 'fast' : 'slow'];
-  const POLL_CAP_MS = 22 * 60 * 1000;
+  // v0.2 P6：22min → 40min（各阶段预算放宽后链最坏 ~32min；必须 > 服务端清扫线 40min 的窗口，
+  // 否则前端会先于后端报超时，而后台其实还在跑）。超时仍提示「刷新页面查看」。
+  const POLL_CAP_MS = 40 * 60 * 1000;
   for (;;) {
     await sleepUntilWake(pollDelayMs(schedule, Date.now() - startedAt));
     if (gen !== generation) throw new Error('页面已切换');
@@ -1044,6 +1167,8 @@ async function pollReviewJob(jobId, gen, counter, lane) {
     } catch { continue; }   // 网络抖动：跳过本轮继续轮询（有上方时长封顶兜底）
     if (gen !== generation) throw new Error('页面已切换');
     if (counter) { try { counter.correct(data.elapsed_ms); } catch { /* 计数器异常不阻断轮询 */ } }   // 不 ?? 0：字段缺失时靠 correct 守卫，勿把计时器打回 0
+    // v0.2 P2：阶段信号驱动小人动画（字段缺失/旧任务 → 静默不展示）
+    try { rvStageSync(data.stage); } catch { /* 动画异常绝不阻断轮询 */ }
     if (data.status === 'complete') return { body: data.body ?? {}, draftId: data.draft_id, essayId: data.essay_id };
     if (data.status === 'failed') {
       const e = data.error || {};
@@ -1072,6 +1197,18 @@ async function finishReview(res, gen, draftId, essayId, lane, { doneToast = '批
   };
   silkDrop('essays'); // 列表的最新得分/批改时间已变：作废列表快照
   editingDraft = false; // 写路径语义：renderAll 展示新批改结果（编辑态下按钮本就不可达，防御性复位）
+  // v0.2 P2：批改完成——把 basis 逐条打进两个气泡，让「评分员在想什么」落地一次，然后拆除。
+  // 动画是加分项：任何异常都吞掉，绝不影响结果渲染。
+  try {
+    const basis = res.result?.basis;
+    if (rvStageEl && rvStageEl.isConnected && basis) {
+      rvStageRender('writing', basis);   // 同一 stage key 会跳过重绘 → 强制换 key 再打
+      rvStageKey = '';
+      rvStageRender('writing', basis);
+      await new Promise(r => setTimeout(r, reducedMotion.matches ? 0 : 1400));
+    }
+  } catch { /* 忽略 */ }
+  try { rvStageTeardown(); } catch { /* 忽略 */ }
   await reload(essayId, gen);
   if (notPersisted) {
     // P2 升级：结果同时保存在任务记录里（job 行 result_json），刷新后仍可找回；
@@ -1103,6 +1240,8 @@ function renderReview() {
   const el = document.getElementById('wb-review');
   const d = activeDraft();
   const rv = latestReview(d);
+  // v0.2 P2：整块 innerHTML 重写会冲掉批改中的小人面板 → 先拆（批改中 reload 也会走到这里）
+  rvStageTeardown();
   if (!rv) { el.innerHTML = ''; return; }
   const r = rv.result || {};
   // 旧记录 / 残缺数据兜底：字段缺失时按 0 渲染，避免整块批改结果渲染失败
@@ -1111,7 +1250,8 @@ function renderReview() {
   const basis = r.basis || {};
 
   // 展示口径与导出报告一致：标准 10+10+5 = 25 分制。
-  // 模型侧仍按 9/9/4 封顶（压分纪律，见 docs/AUDIT.md P0-5），这里只改分母，不改分数值。
+  // 模型侧按 8/8/4 封顶（总分 ≤20，压分纪律见 src/utils/validate.ts SUBSCORE_CAPS），
+  // 这里只改分母，不改分数值——分母/数值刻意分离，不是算错。
   const bars = [
     { name: '内容', val: num(sub.content), max: 10, basis: basis.content },
     { name: '语言', val: num(sub.language), max: 10, basis: basis.language },
@@ -1156,6 +1296,12 @@ function renderReview() {
   // 文案不复述命中的原文、不暴露规则，避免变成"怎么绕过"的教学。
   if (r.integrity && r.integrity.injection_flagged) {
     html += `<div class="verdict-banner warn"><b>已忽略</b>文中的评分指令与「专家已评分」声称，按正文实际水平评分</div>`;
+  }
+
+  // v0.2 P2：两位独立评分员差异 >2 → 走权威评分，提示分数可能不准确（用户 2026-12-04 拍板文案）。
+  // 信号来自 meta（评分后才有，不走 stage）；旧记录无此字段 → 不展示。
+  if (r.score_disagreement === true) {
+    html += `<div class="verdict-banner warn"><b>提示</b>两位独立评分员意见差异较大，评分可能不准确</div>`;
   }
 
   // 两句结论：最优先改进点 + 一个具体亮点（旧记录无此字段则不渲染）
