@@ -945,34 +945,96 @@ const PAWN_SVG = '<svg viewBox="0 0 34 44" aria-hidden="true">'
 
 let rvStageEl = null;      // #wb-review-stage 容器
 let rvStageKey = '';       // 当前已渲染的 stage（避免重复重绘打断动画）
-let rvTypeTimer = null;    // 打字机定时器
+let rvLastThoughts = null; // v0.2 P3：最近一次轮询拿到的评价要点（阶段重绘后据此原样恢复气泡）
+/** 进行中的打字机定时器（v0.2 P3：改为每气泡独立，原来共用一个会让两个气泡互相掐断） */
+const rvTypeTimers = new Set();
 
 function rvStageTeardown() {
-  if (rvTypeTimer) { clearInterval(rvTypeTimer); rvTypeTimer = null; }
+  rvTypeTimers.forEach(t => clearInterval(t));
+  rvTypeTimers.clear();
   rvStageKey = '';
+  rvLastThoughts = null;
   if (rvStageEl) { rvStageEl.remove(); rvStageEl = null; }
 }
 
-/** 打字机：把文本逐字打进气泡（reduced-motion 直接全量显示） */
+/**
+ * 打字机：把文本逐字打进气泡（reduced-motion 直接全量显示）。
+ * v0.2 P3 改造：
+ *  · 增量续打——目标变长（thoughts 逐维到达）时只打新增后缀，不整段重打；
+ *  · 目标未变则完全不打断（轮询每 3-8s 一次，反复重打会一直卡在开头）；
+ *  · 每气泡独立定时器 + 状态挂在节点上（_rvTarget/_rvShown/_rvShownText）。
+ */
 function rvTypeInto(node, text) {
   if (!node) return;
-  if (reducedMotion.matches || !text) { node.textContent = text || ''; return; }
-  let i = 0;
-  node.textContent = '';
+  const target = text || '';
+  if (node._rvTarget === target) return;          // 目标未变：已在打或已打完，不打断
+  const prevShown = typeof node._rvShown === 'number' ? node._rvShown : 0;
+  const prevText = node._rvShownText || '';
+  // 目标不是已显示内容的前缀扩展（内容被换掉）→ 从头重打
+  const extend = target.startsWith(prevText);
+  node._rvTarget = target;
+  if (node._rvTimer) { clearInterval(node._rvTimer); rvTypeTimers.delete(node._rvTimer); node._rvTimer = null; }
+
+  if (reducedMotion.matches) {
+    node.textContent = target;
+    node._rvShown = target.length; node._rvShownText = target;
+    return;
+  }
+  if (!extend) { node.textContent = ''; node._rvShown = 0; node._rvShownText = ''; }
+  if (node._rvShown >= target.length) {           // 已显示完（纯扩展但无新增）→ 只更新目标
+    node._rvShownText = target;
+    return;
+  }
   const caret = document.createElement('span');
   caret.className = 'rv-caret';
   node.appendChild(caret);
-  if (rvTypeTimer) clearInterval(rvTypeTimer);
-  rvTypeTimer = setInterval(() => {
-    i += 2;
-    node.textContent = text.slice(0, i);
-    if (i >= text.length) {
-      clearInterval(rvTypeTimer);
-      rvTypeTimer = null;
+  node._rvTimer = setInterval(() => {
+    const t = node._rvTarget;
+    node._rvShown = Math.min(node._rvShown + 2, t.length);
+    node._rvShownText = t.slice(0, node._rvShown);
+    node.textContent = node._rvShownText;
+    if (node._rvShown >= t.length) {
+      clearInterval(node._rvTimer);
+      rvTypeTimers.delete(node._rvTimer);
+      node._rvTimer = null;
     } else {
       node.appendChild(caret);
     }
   }, 34);
+  rvTypeTimers.add(node._rvTimer);
+}
+
+/** v0.2 P3：两个气泡的要点文本（A=内容，B=语言+结构）。thoughts 缺维度时留空。 */
+function rvThoughtTexts(thoughts) {
+  const t = thoughts && typeof thoughts === 'object' ? thoughts : {};
+  return {
+    1: typeof t.content === 'string' ? t.content : '',
+    2: [t.language, t.organization].filter(s => typeof s === 'string' && s).join('\n'),
+  };
+}
+
+/** 阶段重绘后把气泡按上次已显示内容原样恢复（不重打，避免每次切阶段都从头打字） */
+function rvThoughtRestore() {
+  if (!rvStageEl || !rvLastThoughts) return;
+  for (const [n, text] of Object.entries(rvThoughtTexts(rvLastThoughts))) {
+    const node = rvStageEl.querySelector(`[data-pawn="${n}"]`);
+    if (!node || !text) continue;
+    node.textContent = text;
+    node._rvTarget = text; node._rvShown = text.length; node._rvShownText = text;
+  }
+}
+
+/**
+ * v0.2 P3：批改中把三发评价要点打进气泡（thoughts 来自 GET /api/review-jobs/:id，纯观测）。
+ * 只更新气泡文本、**不重绘面板**（保住进行中的 CSS 动画）；阶段切换的重绘由 rvStageRender 负责。
+ */
+function rvThoughtSync(thoughts) {
+  if (!thoughts || typeof thoughts !== 'object') return;
+  rvLastThoughts = thoughts;
+  if (!rvStageEl || !rvStageEl.isConnected) return;   // 面板未挂载/已拆：等下次阶段渲染时再恢复
+  for (const [n, text] of Object.entries(rvThoughtTexts(thoughts))) {
+    rvTypeInto(rvStageEl.querySelector(`[data-pawn="${n}"]`), text);
+  }
 }
 
 /**
@@ -1026,7 +1088,10 @@ function rvStageRender(stage, basis) {
   rvStageEl.innerHTML = `<div class="rv-stage-row">${pawns}${referee}</div>`
     + `<div class="rv-stage-label">${cfg.label}${dots}</div>`;
 
-  // 评价要点打字机：只有拿到 basis 才打（批改中通常为空 → 气泡留白）
+  // v0.2 P3：每次阶段重绘都把上次的评价要点原样恢复（否则切阶段时气泡被 innerHTML 清空）
+  rvThoughtRestore();
+
+  // 批改完成：basis 逐条打字机（thoughts 已在批改中播过，这里换成最终依据）
   if (basis) {
     rvTypeInto(rvStageEl.querySelector('[data-pawn="1"]'), basis.content || basis.language || '');
     rvTypeInto(rvStageEl.querySelector('[data-pawn="2"]'), basis.language || basis.content || '');
@@ -1036,6 +1101,11 @@ function rvStageRender(stage, basis) {
 /** 轮询拿到 stage 时调用（renderReview 会覆盖 #wb-review，所以每次轮询都要重挂） */
 function rvStageSync(stage) {
   rvStageRender(stage, null);
+}
+
+/** 轮询拿到 thoughts 时调用（v0.2 P3）：批改中把评价要点打进气泡，不重绘面板 */
+function rvThoughtsSync(thoughts) {
+  try { rvThoughtSync(thoughts); } catch { /* 动画异常绝不阻断轮询 */ }
 }
 
 // ── 轮询节奏（2026-11-29 与批改链耗时结构对齐，省免费档请求额度）──
@@ -1169,6 +1239,8 @@ async function pollReviewJob(jobId, gen, counter, lane) {
     if (counter) { try { counter.correct(data.elapsed_ms); } catch { /* 计数器异常不阻断轮询 */ } }   // 不 ?? 0：字段缺失时靠 correct 守卫，勿把计时器打回 0
     // v0.2 P2：阶段信号驱动小人动画（字段缺失/旧任务 → 静默不展示）
     try { rvStageSync(data.stage); } catch { /* 动画异常绝不阻断轮询 */ }
+    // v0.2 P3：评价要点逐维到达就打进气泡（字段缺失/旧任务 → 静默留白）
+    try { rvThoughtsSync(data.thoughts); } catch { /* 动画异常绝不阻断轮询 */ }
     if (data.status === 'complete') return { body: data.body ?? {}, draftId: data.draft_id, essayId: data.essay_id };
     if (data.status === 'failed') {
       const e = data.error || {};
@@ -1197,15 +1269,25 @@ async function finishReview(res, gen, draftId, essayId, lane, { doneToast = '批
   };
   silkDrop('essays'); // 列表的最新得分/批改时间已变：作废列表快照
   editingDraft = false; // 写路径语义：renderAll 展示新批改结果（编辑态下按钮本就不可达，防御性复位）
-  // v0.2 P2：批改完成——把 basis 逐条打进两个气泡，让「评分员在想什么」落地一次，然后拆除。
-  // 动画是加分项：任何异常都吞掉，绝不影响结果渲染。
+  // v0.2 P2/P3：批改完成——把 basis 逐条打进两个气泡，让「评分员在想什么」落地一次，然后拆除。
+  // v0.2 P3：停留时长按文本长度自适应（原固定 1400ms，长 basis 只打出一小截就拆），
+  // 并允许点击面板立即跳过。动画是加分项：任何异常都吞掉，绝不影响结果渲染。
   try {
     const basis = res.result?.basis;
     if (rvStageEl && rvStageEl.isConnected && basis) {
       rvStageRender('writing', basis);   // 同一 stage key 会跳过重绘 → 强制换 key 再打
       rvStageKey = '';
       rvStageRender('writing', basis);
-      await new Promise(r => setTimeout(r, reducedMotion.matches ? 0 : 1400));
+      if (!reducedMotion.matches) {
+        const len = (basis.content || basis.language || '').length
+          + (basis.language || basis.content || '').length;
+        // 34ms/2字 → 约 17ms/字；封顶 6s（结果区已在下方渲染，不阻塞用户太久）
+        const dwell = Math.min(6000, Math.max(1400, Math.round(len * 17)));
+        await new Promise(resolve => {
+          const t = setTimeout(resolve, dwell);
+          rvStageEl.addEventListener('click', () => { clearTimeout(t); resolve(); }, { once: true });
+        });
+      }
     }
   } catch { /* 忽略 */ }
   try { rvStageTeardown(); } catch { /* 忽略 */ }

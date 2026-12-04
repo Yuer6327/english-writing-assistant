@@ -26,6 +26,8 @@ export interface ReviewJobRow {
   review_id: number | null;
   /** v0.2 P2：批改阶段（纯观测，前端动画信号源；不参与状态机/锁/对账） */
   stage: ReviewStage | null;
+  /** v0.2 P3：三发评价要点 JSON（纯观测，前端批改中思考流；不参与状态机/锁/对账） */
+  thoughts: string | null;
 }
 
 /** 批改阶段（v0.2 P2）。前端「两位评分员小人思考」动画按它切换画面；
@@ -53,6 +55,59 @@ export async function setReviewStage(env: Env, id: string, stage: ReviewStage): 
     console.error(`[review-jobs] stage 写入失败（忽略，不影响批改）:`,
       err instanceof Error ? err.message : err);
   }
+}
+
+/** 三发分项评价的维度名（与 services/review-job.ts 的 evalSpecs 同源语义） */
+export type ThoughtDim = 'content' | 'language' | 'organization';
+
+/** thoughts 列的 JSON 形态：每维一段已截断的要点摘要（前端展示用） */
+export interface ReviewThoughts {
+  content?: string;
+  language?: string;
+  organization?: string;
+}
+
+/** 单维要点摘要的长度上限（字符）。防 D1 行膨胀：三条合计 ≤ 约 1.2KB */
+const THOUGHT_MAX_LEN = 400;
+
+/**
+ * 写「评价要点」（v0.2.3）：让前端在批改中就能把评分员的观察打进气泡。
+ * **纯观测、绝不阻塞批改**：与 setReviewStage 同策略——任何失败都吞掉只记日志，
+ * 信号丢了只是退回「批改中气泡留白」的旧体验，绝不能因此让批改失败或变慢。
+ *
+ * 写入是**读-改-写**（先读已有 thoughts 再合并本维）：三发评价并行完成、各写一次，
+ * 直接整列覆盖会丢掉先到的维度。并发窗口极窄（Promise.allSettled 同一事件循环内
+ * 依次写），且丢失只影响动画不影响批改，故不加事务/行锁。
+ */
+export async function appendReviewThought(
+  env: Env, id: string, dim: ThoughtDim, text: string,
+): Promise<void> {
+  try {
+    const row = await env.DB.prepare('SELECT thoughts FROM review_jobs WHERE id = ?')
+      .bind(id).first<{ thoughts: string | null }>();
+    if (!row) return;   // job 行不存在（已清扫/已删）：观测信号无意义，直接放弃
+    const prev = row.thoughts ? parseThoughts(row.thoughts) : {};
+    const next: ReviewThoughts = { ...prev, [dim]: text.slice(0, THOUGHT_MAX_LEN) };
+    await env.DB.prepare('UPDATE review_jobs SET thoughts = ?, updated_at = ? WHERE id = ?')
+      .bind(JSON.stringify(next), Date.now(), id).run();
+  } catch (err) {
+    console.error(`[review-jobs] thoughts 写入失败（忽略，不影响批改）:`,
+      err instanceof Error ? err.message : err);
+  }
+}
+
+/** 解析 thoughts 列：脏数据一律回落空对象（观测字段，绝不能因解析失败影响批改或轮询） */
+export function parseThoughts(v: unknown): ReviewThoughts {
+  if (typeof v !== 'string' || !v) return {};
+  try {
+    const j = JSON.parse(v) as Record<string, unknown>;
+    if (!j || typeof j !== 'object') return {};
+    const out: ReviewThoughts = {};
+    for (const dim of ['content', 'language', 'organization'] as const) {
+      if (typeof j[dim] === 'string' && j[dim]) out[dim] = j[dim] as string;
+    }
+    return out;
+  } catch { return {}; }
 }
 
 /** running 任务的超时兜底线：v0.2 P6 各阶段预算放宽后链最坏 ~32min（Workflow step timeout），
@@ -108,7 +163,7 @@ export async function recoverToComplete(env: Env, id: string, resultJson: string
 export async function getReviewJob(env: Env, id: string, userId?: string): Promise<ReviewJobRow | null> {
   const row = await env.DB.prepare(
     `SELECT id, user_id, essay_id, draft_id, mode, lane, status, hold_id, hold_mode,
-            started_at, finished_at, result_json, error, review_id, stage
+            started_at, finished_at, result_json, error, review_id, stage, thoughts
      FROM review_jobs WHERE id = ?`,
   ).bind(id).first<ReviewJobRow>();
   if (!row) return null;

@@ -48,7 +48,7 @@ import { scanTopicImages, type ImageTextScan } from '../utils/image-text';
 import { quotaState, successStmtIfInserted, beijingDay } from '../utils/quota';
 import { estimateImageTokens, estimateTextTokens } from '../utils/limits';
 import { resolveSeedContent } from '../sample/seed-content';
-import { finalizeReviewJob, recoverToComplete, markJobReviewId, setReviewStage } from '../utils/review-jobs';
+import { finalizeReviewJob, recoverToComplete, markJobReviewId, setReviewStage, appendReviewThought } from '../utils/review-jobs';
 
 /** POST 提交给工作流的参数（≤1MiB 限制内，实际 ~1KB；正文一律由工作流自读 D1） */
 export interface ReviewJobParams {
@@ -605,6 +605,24 @@ export async function runReviewChain(env: Env, p: ReviewJobParams, prep: ReviewP
       return [...lines, summaryKept ? `小结：${summaryKept}` : ''].filter(Boolean).join('\n');
     };
 
+    /**
+     * 气泡摘要（v0.2 P3）：给前端「评分员在想什么」用的**短**文本。
+     * formatEval 产出的是给评分发读的完整清单（含 quote），直接进气泡会撑爆画面；
+     * 这里只取「问题本身」并压到 2-3 条，quote 已在全文里可对照，气泡不复述。
+     * 褒扬过滤已在调用前做过（kept），summary 再过一次同判据。
+     */
+    const bubbleText = (kept: unknown[], rawSummary: unknown): string => {
+      const items = kept
+        .map((p: any) => (typeof p?.what === 'string' ? p.what.trim() : ''))
+        .filter(Boolean)
+        .slice(0, 2);
+      if (!items.length) {
+        const s = typeof rawSummary === 'string' ? rawSummary.slice(0, 120) : '';
+        return stripPraiseFromProblems([{ quote: 'x', what: s }]).length ? s : '未发现实质问题';
+      }
+      return items.map((w, i) => `${i + 1}. ${w.slice(0, 110)}`).join('\n');
+    };
+
     if (useNewChain) {
       // ── 1) 定调：jev 印象分 + argumentation 布尔 ──
       await setReviewStage(env, p.jobId, 'toning');
@@ -674,6 +692,11 @@ export async function runReviewChain(env: Env, p: ReviewJobParams, prep: ReviewP
             if (kept.length !== rawCount) {
               console.error(`[review] ${evalSpecs[i].dim} 维度评价丢弃 ${rawCount - kept.length} 条褒扬条目（剩 ${kept.length} 条）`);
             }
+            // v0.2 P3：把本维要点摘要写进 job 行，前端批改中就能打进气泡（纯观测，
+            // 写失败已在 appendReviewThought 内吞掉，绝不阻塞批改）。刻意 void 不 await：
+            // 三发写并发落到 D1，await 会把写延迟串进评价阶段；观测信号晚一拍到
+            // 前端无感（轮询本就 3-8s 一拍）。
+            void appendReviewThought(env, p.jobId, evalSpecs[i].dim, bubbleText(kept, j?.summary));
           } catch (err) {
             console.error(`[review] ${evalSpecs[i].dim} 维度评价解析失败（该维度无评价）:`,
               err instanceof Error ? err.message : err);

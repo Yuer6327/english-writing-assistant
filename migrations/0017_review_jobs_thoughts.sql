@@ -1,0 +1,12 @@
+-- 2026-12-04（v0.2.3）：批改任务「评价要点」列 —— 前端两位评分员小人批改中的思考流信号源。
+-- 背景：stage 列只给出阶段名（evaluating/scoring…），批改中气泡是空的；批改完成后才用
+-- basis 打字机播 1.4s 就拆掉。用户反馈「刚显示一点点就隐藏掉了」。
+-- 本列让三发分项评价（内容/语言/结构）产出后即写入，前端轮询时就能把要点逐条打进气泡，
+-- 实现「批改中就能看到评分员在想什么」，无需新增流式通道（Workflow 内增量无法透出 HTTP 层）。
+--
+-- thoughts 是**纯观测字段**：不参与状态机判定、不影响并发锁、不影响 settle/对账，
+-- 写失败绝不能阻塞批改（写入全部 try/catch 吞掉，与 stage 同策略）。
+-- 形态：JSON 字符串 {"content":"…","language":"…","organization":"…"}，每维为已截断的要点摘要
+-- （服务端限制长度，防 D1 行膨胀；前端只做展示，不参与任何判定）。
+-- 幂等：ALTER TABLE ADD COLUMN 重复执行报 duplicate column name，migrate.js 已列为可容错。
+ALTER TABLE review_jobs ADD COLUMN thoughts TEXT;

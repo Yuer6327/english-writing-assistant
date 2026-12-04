@@ -33,7 +33,7 @@ import { MAX_IMAGES, MAX_IMAGE_CHARS, estimateImageTokens, estimateTextTokens, A
 import { resolveSeedContent } from '../sample/seed-content';
 import {
   createReviewJob, getReviewJob, finalizeJobAfterFailure, getRunningReviewJob, deleteReviewJob,
-  hasRunningReviewJob, REVIEW_JOB_STALE_MS,
+  hasRunningReviewJob, REVIEW_JOB_STALE_MS, parseThoughts,
 } from '../utils/review-jobs';
 // （finalizeReviewJob/markJobReviewId 在 services/review-job.ts 与清扫路径内使用）
 
@@ -732,6 +732,7 @@ api.get('/review-jobs/:id', userMiddleware, async (c) => {
     if (status === 'complete') return c.json({
       status, started_at: job.started_at, elapsed_ms: Date.now() - job.started_at,
       essay_id: job.essay_id, draft_id: job.draft_id, stage: job.stage,
+      thoughts: parseThoughts(job.thoughts),
       body: fin.resultJson ? parseJsonField<Record<string, unknown>>(fin.resultJson, {}, `job:${job.id}`) : undefined,
     });
     error = JSON.stringify(staleBody);
@@ -752,6 +753,8 @@ api.get('/review-jobs/:id', userMiddleware, async (c) => {
     draft_id: job.draft_id,
     // v0.2 P2：批改阶段（前端小人动画信号源；纯观测，缺省 null = 旧数据/写入失败，前端退回无阶段体验）
     stage: job.stage,
+    // v0.2 P3：三发评价要点（前端批改中思考流；纯观测，解析失败/旧数据 → 空对象，气泡留白）
+    thoughts: parseThoughts(job.thoughts),
     body: resultJson ? parseJsonField<Record<string, unknown>>(resultJson, {}, `job:${job.id}`) : undefined,
     error: !failedWithReview && error ? parseJsonField<Record<string, unknown>>(error, {}, `job-err:${job.id}`) : undefined,
   });
