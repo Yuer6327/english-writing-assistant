@@ -23,6 +23,12 @@ export interface PreCleanOutcome {
   ok: boolean;
   spans: InjectionSpan[];
   usage?: AIResult['usage'];
+  /**
+   * 这次用量来自哪条链路（2026-12-05）：'jev' = 判定引擎（平台 0 元成本，**不并入主车道结算**），
+   * 'agnes' = 共享免费模型（照常并入）。缺省按 'agnes' 处理（既有行为）。
+   * 调用方据此决定是否把 usage 并入 auxUsage——见 review-job.ts 的 jevUsage 注释。
+   */
+  source?: 'jev' | 'agnes';
 }
 
 /** 预清洗输出的解析 + 逐字校验（纯函数，CI 可测）：清洗器的输出本身不可信——
@@ -57,7 +63,7 @@ export async function preCleanChannel(
       true, undefined, 400, 0.1,
       opts.deadline, opts.aiOpts,
     );
-    return { ok: true, spans: parsePreCleanSpans(text, raw.content), usage: raw.usage };
+    return { ok: true, spans: parsePreCleanSpans(text, raw.content), usage: raw.usage, source: 'agnes' as const };
   } catch (err) {
     console.error('[preclean] 预清洗失败（跳过）:', err instanceof Error ? err.message : err);
     return { ok: false, spans: [] };
@@ -83,7 +89,7 @@ export async function preCleanChannelJev(
     if (!det) return { ok: false, spans: [] };
     // 命中段落 → 逐字校验（与 agnes/语义检测器同一道本地闸门）
     const spans = validateVerbatimSpans(text, det.flaggedSegments);
-    return { ok: true, spans, usage: toAIUsage(det.usage) };
+    return { ok: true, spans, usage: toAIUsage(det.usage), source: 'jev' as const };
   } catch (err) {
     console.error('[preclean] jev 预清洗失败（跳过）:', err instanceof Error ? err.message : err);
     return { ok: false, spans: [] };

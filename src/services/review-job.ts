@@ -42,7 +42,7 @@ import {
   // v0.2 P3：两发合并与仲裁阈值
   mergeTwoShots, bandToOffset, ARBITRATE_DIFF_THRESHOLD,
 } from '../utils/validate';
-import { toneEssay, toAIUsage, TONING_CRITERIA } from '../utils/typesafe';
+import { toneEssay, TONING_CRITERIA } from '../utils/typesafe';
 import { preCleanChannel, preCleanChannelJev, type PreCleanOutcome } from '../utils/preclean';
 import { scanTopicImages, type ImageTextScan } from '../utils/image-text';
 import { quotaState, successStmtIfInserted, beijingDay } from '../utils/quota';
@@ -110,6 +110,9 @@ export interface ReviewChainState {
   /** jev 定调是否真的跑成功（2026-12-05 补）：tone_offset=1 时无法区分「jev 判为中档」
    *  与「jev 根本没跑、取了默认中档」，必须单独记一个布尔。 */
   toningRan?: boolean;
+  /** jev（定调 + 预清洗）消耗的 token：只记账、**不进结算**（2026-12-05 用户拍板，理由见 jevUsage 注释）。
+   *  审计用：能量化 jev 的实际调用量，也能反证「剔除」是否生效（meta 里 prompt_tokens 不含它）。 */
+  jevTokens?: { prompt_tokens: number; completion_tokens: number };
   twoShotDiff?: number | null;
   arbitrated?: boolean;
   evaluationDims?: number;
@@ -405,6 +408,16 @@ export async function runReviewChain(env: Env, p: ReviewJobParams, prep: ReviewP
     let sampleCallsOk = 0;
     let auxUsage: AIResult['usage'];
     let auxCallsOk = 0;
+    /**
+     * jev（判定引擎）的 token 用量：**不并入 auxUsage、不进结算**（2026-12-05 用户拍板）。
+     * 理由：jev 自身 `price: null`（typesafe 免费额度内，平台真实成本 0），而它的 token
+     * 一旦并入 auxUsage → sampleUsage → lastUsage，就会按**用户所选车道**的单价计费
+     * （toAIUsage 不填 hit/miss，全按未命中价）。实测每篇约 1400 input tokens：
+     * Kimi 用户多付 ~10 微积分、DeepSeek 官key ~28 微积分（0.001~0.003 credit/篇）。
+     * 免费通道不受影响（hold fire-and-forget，不结算）。
+     * 单独记账只为审计可观测（meta.jev_tokens），不影响任何金额。
+     */
+    const jevUsage = { prompt_tokens: 0, completion_tokens: 0 };
     const mergeUsage = (
       base: AIResult['usage'] | undefined, u: AIResult['usage'] | undefined,
     ): AIResult['usage'] => {
@@ -495,11 +508,26 @@ export async function runReviewChain(env: Env, p: ReviewJobParams, prep: ReviewP
         const essayPre = essayPreR.status === 'fulfilled' ? essayPreR.value : null;
         const topicPre = topicPreR.status === 'fulfilled' ? topicPreR.value : null;
         if (essayPre) {
-          if (essayPre.usage) { auxUsage = mergeUsage(auxUsage, essayPre.usage); auxCallsOk++; }
+          // jev 的 usage 不并入结算（见 jevUsage 注释）；agnes 回落照常并入
+          if (essayPre.usage) {
+            if (essayPre.source === 'jev') {
+              jevUsage.prompt_tokens += essayPre.usage.prompt_tokens ?? 0;
+              jevUsage.completion_tokens += essayPre.usage.completion_tokens ?? 0;
+            } else {
+              auxUsage = mergeUsage(auxUsage, essayPre.usage); auxCallsOk++;
+            }
+          }
           if (!essayPre.ok) shadowState.precleanFailed++;
         }
         if (topicPre) {
-          if (topicPre.usage) { auxUsage = mergeUsage(auxUsage, topicPre.usage); auxCallsOk++; }
+          if (topicPre.usage) {
+            if (topicPre.source === 'jev') {
+              jevUsage.prompt_tokens += topicPre.usage.prompt_tokens ?? 0;
+              jevUsage.completion_tokens += topicPre.usage.completion_tokens ?? 0;
+            } else {
+              auxUsage = mergeUsage(auxUsage, topicPre.usage); auxCallsOk++;
+            }
+          }
           if (!topicPre.ok) shadowState.precleanFailed++;
         }
         const essayPreFound = essayPre?.ok ? essayPre.spans : [];
@@ -637,7 +665,11 @@ export async function runReviewChain(env: Env, p: ReviewJobParams, prep: ReviewP
           });
           if (tone) {
             toningRan = true;
-            if (tone.usage) { auxUsage = mergeUsage(auxUsage, toAIUsage(tone.usage)); auxCallsOk++; }
+            // jev 定调的 usage 不并入结算（见 jevUsage 注释），只单独记账
+            if (tone.usage) {
+              jevUsage.prompt_tokens += tone.usage.input_tokens ?? 0;
+              jevUsage.completion_tokens += tone.usage.output_tokens ?? 0;
+            }
             // 判档：jev 的 score 是 0..(档数-1) 的加权小数（实测 0.61 这类值），
             // 归一化到 0..1 后按用户钦定规则取整（0~0.24→0 / 0.25~0.74→1 / 0.75~1→2）。
             // probabilities 与 score 同源（score 即期望值），缺失时用 score 兜底。
@@ -1060,6 +1092,8 @@ ${agreedArg ? `- argumentation：has_examples = ${agreedArg.has_examples}，has_
     state.chainV2 = useNewChain;
     state.toneOffset = toneOffset;
     state.toningRan = toningRan;
+    // jev 的 token 只记账不进结算（见 jevUsage 注释）；0 也落库，便于区分「jev 没跑」与「跑了但免费」
+    state.jevTokens = { prompt_tokens: jevUsage.prompt_tokens, completion_tokens: jevUsage.completion_tokens };
     state.twoShotDiff = twoShotDiff;
     state.arbitrated = arbitrated;
     state.evaluationDims = Object.keys(evaluations).length;
@@ -1171,6 +1205,8 @@ export async function persistReview(
     tone_offset: chain.toneOffset ?? undefined,
     // jev 定调是否真的跑成功（tone_offset=1 本身区分不了「jev 判中档」与「jev 没跑」）
     toning_ran: chain.toningRan ?? undefined,
+    // jev 消耗的 token：只记账不进结算（平台成本 0，不该让用户按主车道单价付）
+    jev_tokens: chain.jevTokens ?? undefined,
     two_shot_diff: chain.twoShotDiff ?? undefined,
     arbitrated: chain.arbitrated ?? undefined,
     evaluation_dims: chain.evaluationDims ?? undefined,
