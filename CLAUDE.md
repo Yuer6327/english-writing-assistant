@@ -117,6 +117,7 @@
     ├── js/swup.js             # 自研 SPA 路由（预取缓存 + 同文档 VT；SPA_PAGES: / index essay settings admin）
     ├── js/export.js           # 报告导出 DOCX/PDF（CDN 按需加载）
     ├── js/mobile.js           # 手机端增强层（触屏门禁，滚动收缩除外：键盘避让/表单折叠/PWA 安装引导）
+    ├── js/notice.js           # 公告栏：导航栏小铃铛 + 未读红点 + 弹出面板（内容为静态数组 NOTICES，见「公告栏」小节）
     ├── manifest.json + icons/ # PWA 轻应用：manifest + 图标切片（源图在 scripts/assets/icon-source.png，换图重跑 make-icons.mjs）
     ├── css/mobile.css         # 手机端适配层（≤640/横屏手机 玻璃导航/浮动批改胶囊/safe-area/16px 输入；桌面不应用）
     └── css/style.css          # 兄弟项目变量体系 + 靛蓝强调色 + 工作台组件样式
@@ -206,7 +207,11 @@
 
 ### 版本参数卫生
 
-静态文件内容变了 → **装载它的 URL/ import 说明符的 `?v=` 必须同步 bump**（否则回访浏览器的旧副本 import 旧 api.js URL → 同一模块双实例化 → sessionCache 分裂/游客 wg cookie 双发）。当前台账（2026-12-04）：api.js/index/settings/admin/auth/swup/export/pdf-report/word-report = `20261128b`；essay.js = `20261204c`（v0.2 批改阶段小人动画 / 评分分歧横幅）；style.css = `20261204a`（.rv-stage/.rv-pawn 小人动画）；mobile.css = `20261204a`（小人动画手机适配）；mobile.js = `20261129d`（安装横幅：Web Share API 拉起系统共享面板 + 模糊遮罩 + 精简文案）；silk.js 保持 `20261121a`，theme.js 保持 `20261027c`。改 api.js 时必须全量 grep 它的 import 说明符（9 处）。
+静态文件内容变了 → **装载它的 URL/ import 说明符的 `?v=` 必须同步 bump**（否则回访浏览器的旧副本 import 旧 api.js URL → 同一模块双实例化 → sessionCache 分裂/游客 wg cookie 双发）。当前台账（2026-12-05）：api.js/index/settings/admin/auth/swup/export/pdf-report/word-report = `20261128b`；essay.js = `20261205a`；style.css / mobile.css / mobile.js / notice.js = `20261205b`（公告栏；iOS 安装入口改底部小胶囊、去遮罩）；silk.js 保持 `20261121a`，theme.js 保持 `20261027c`。改 api.js 时必须全量 grep 它的 import 说明符（9 处）。**注意：同一天内再次改动已 bump 过的文件要继续 bump（`20261205a` → `20261205b`），不能沿用旧标签**——沿用等于没 bump。
+
+### 公告栏（notice.js，2026-12-05）
+
+`public/js/notice.js`：导航栏小铃铛 + 未读红点 + 弹出面板，4 个 SPA 壳（index/essay/settings/admin）各挂一个 `<script type="module">`，登录/注册页不挂。**公告是前端静态数组 `NOTICES`**：新增一条 = 往数组最前面加对象（`id` 必须是新值——已读状态按 id 记在 `localStorage['wa.notice.read.v1']`；`body` 支持 `**粗体**` / `~~删除线~~`，先转义再替换）。**改完必须同步 bump 各 HTML 里 notice.js 的 `?v=`**，否则回访浏览器拿缓存旧副本、新公告要等缓存过期。展开面板即视为已读（红点熄灭）；Esc / 点外部 / 页面滚动 / 前进后退都会收起，Tab 在铃铛与面板间循环。
 
 ## 安全约定（改代码前必读）
 

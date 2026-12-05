@@ -12,7 +12,8 @@
 //      （竖屏全量避让：弹窗上移+收缩；横屏/键盘占比过高只收导航）
 //   4. 首页新建表单渐进披露（原生 details 包裹，仅触屏且 ≤640px）
 //   5. PWA 安装引导：Android/桌面 Chrome beforeinstallprompt → 页脚入口
-//      （仅触屏显示）；iOS 无该事件 → 首页一次性「添加到主屏幕」提示
+//      （仅触屏显示）；iOS 无该事件 → 首页底部小胶囊「添加到桌面」
+//      （点按拉起系统共享面板；不遮罩、不自动消失）
 // ============================================================
 
 const isTouch = matchMedia('(hover: none) and (pointer: coarse)');
@@ -195,36 +196,36 @@ if (!isStandalone) {
   });
 }
 
-// iOS：无 beforeinstallprompt。首页玻璃胶囊提示「分享 → 添加到主屏幕」；
-// 手动关闭后不再打扰；自动消失不计数但最多出现 3 次（慢读者重访不至于反复被弹）。
+// iOS：无 beforeinstallprompt。首页底部小胶囊「添加到桌面」，点一下拉起系统共享
+// 面板（面板里选「添加到主屏幕」）——2026-12-05 用户反馈：不要弹窗、不要遮罩，
+// 只要一个不挡操作的小入口，所以不做自动消失、不做滚动即收；× = 不再提示
+// （localStorage，与旧横幅同款语义），关掉后不再出现。
 // 微信内置浏览器分享面板没有「添加到主屏幕」→ 明确排除，不给不可执行的指引（R2-P1-1）。
-// 注：iPadOS 13+ 伪装 Mac UA 不命中 → iPad 不出提示（只损失提示，无误报，可接受）。
+// 注：iPadOS 13+ 伪装 Mac UA 不命中 → iPad 不出入口（只损失入口，无误报，可接受）。
+const IOS_HINT_KEY = 'pwa-ios-hint-dismissed';
+function iosHintDismissed() {
+  try { return !!localStorage.getItem(IOS_HINT_KEY); } catch { return false; }
+}
 if (!isStandalone && isTouch.matches && /iphone|ipad|ipod/i.test(navigator.userAgent)
     && !/micromessenger|wechatdevtools/i.test(navigator.userAgent)
-    && !localStorage.getItem('pwa-ios-hint-dismissed')
-    && (+(localStorage.getItem('pwa-ios-hint-count') || 0) < 3)
-    && /^\/(index\.html)?$/.test(location.pathname)) {
+    && !iosHintDismissed()) {
+  // 等首屏与 swup 就位后再挂（延迟只是让入场动画可见）
   setTimeout(() => {
-    // 900ms 内用户可能已经 swup 切页（pathname 变了）或已安装（极边缘）→ 复查
-    if (isStandalone || !/^\/(index\.html)?$/.test(location.pathname)) return;
-    localStorage.setItem('pwa-ios-hint-count', String(+(localStorage.getItem('pwa-ios-hint-count') || 0) + 1));
+    // 900ms 内用户可能已经 swup 切走（main 换成了别的页）或已安装（极边缘）→ 复查
+    const main = document.getElementById('main');
+    if (isStandalone || !main || !/^\/(index\.html)?$/.test(location.pathname)) return;
     const hint = document.createElement('div');
     hint.className = 'pwa-ios-hint';
-    // 模糊遮罩：突出横幅内容；视觉层 pointer-events:none 不挡交互（滚动即收等生命周期不受影响）
-    const backdrop = document.createElement('div');
-    backdrop.className = 'pwa-hint-backdrop';
-    const text = document.createElement('span');
-    text.setAttribute('role', 'status');   // live region 只包文案（close 按钮不被卷入播报）
-    // 文案定稿（真机反馈 2026-11-29）：安装路径一步到位
-    text.innerHTML = '把小C安装到桌面：「共享」→「查看更多」→「添加到主屏幕」';
+    hint.setAttribute('role', 'group');
+    hint.setAttribute('aria-label', '安装到桌面');
     const close = document.createElement('button');
     close.type = 'button';
     close.className = 'pwa-hint-close';
     close.textContent = '×';
     close.setAttribute('aria-label', '不再提示');
     const dismiss = () => {
-      localStorage.setItem('pwa-ios-hint-dismissed', '1');
-      cleanup();
+      try { localStorage.setItem(IOS_HINT_KEY, '1'); } catch { /* 存不了：本次页面内仍会消失，下次再出现 */ }
+      hint.remove();
     };
     close.addEventListener('click', dismiss);
     // Web Share API（参考 fuwari-cf ShareButton）：点按钮直接拉起系统共享面板，
@@ -238,7 +239,7 @@ if (!isStandalone && isTouch.matches && /iphone|ipad|ipod/i.test(navigator.userA
       const action = document.createElement('button');
       action.type = 'button';
       action.className = 'pwa-hint-action';
-      action.textContent = '打开共享面板';
+      action.textContent = '添加到桌面';
       action.addEventListener('click', async () => {
         try {
           await navigator.share({
@@ -246,37 +247,22 @@ if (!isStandalone && isTouch.matches && /iphone|ipad|ipod/i.test(navigator.userA
             text: '把小C装到主屏幕，像 App 一样用',
             url: location.origin + '/',
           });
-          // 面板完成（无论是否真的添加）→ 提示已尽责，落盘关闭
-          localStorage.setItem('pwa-ios-hint-dismissed', '1');
-          cleanup();
-        } catch (err) {
-          // AbortError = 用户取消面板：横幅保留；其他失败（环境异常）：同样保留走手动路径
+          // 面板完成（无论是否真的添加）→ 入口已尽责，收起
+          dismiss();
+        } catch {
+          // AbortError = 用户取消面板：入口保留，可再点；其他失败（环境异常）同样保留
         }
       });
-      hint.append(text, action, close);
+      hint.append(action, close);
     } else {
-      hint.append(text, close);
+      // 无系统共享面板（iOS < 12.2 等）：只给一行手动路径 + 关闭
+      const label = document.createElement('span');
+      label.className = 'pwa-hint-label';
+      label.textContent = '分享 → 添加到主屏幕';
+      hint.append(label, close);
     }
-    // 生命周期收尾：提示挂 body（fixed），swup 切页不会摘它——切到工作台会盖住
-    // 会话横幅/登录 CTA（审计 R3-P2-1），开始滚动也会长期遮挡正文条带，
-    // 因此「切页即收、滚动即收」；25s 兜底自动收起
-    const navMo = new MutationObserver(() => {
-      if (!/^\/(index\.html)?$/.test(location.pathname)) cleanup();
-    });
-    const onScrollAway = () => {
-      if (window.scrollY > 40) cleanup();
-    };
-    let autoTimer = null;
-    function cleanup() {
-      hint.remove();
-      backdrop.remove();
-      navMo.disconnect();
-      document.removeEventListener('scroll', onScrollAway, { capture: true });
-      clearTimeout(autoTimer);
-    }
-    navMo.observe(document.getElementById('main') || document.body, { attributes: true, attributeFilter: ['data-page-module'] });
-    document.addEventListener('scroll', onScrollAway, { passive: true, capture: true });
-    document.body.append(backdrop, hint);
-    autoTimer = setTimeout(cleanup, 25000);   // 读文案→分享→找条目的动作链需要时间
+    // 挂 body（fixed）：swup 切页不会摘它，CSS 负责在工作台/设置/管理页隐藏
+    // （工作台底部要让给「批改」胶囊）
+    document.body.appendChild(hint);
   }, 900);
 }

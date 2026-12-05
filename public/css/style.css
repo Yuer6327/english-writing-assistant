@@ -198,6 +198,66 @@ code {
 }
 .theme-toggle:hover { background: var(--bg-hover); }
 
+/* ===== 公告栏（notice.js）：小铃铛 + 未读红点 + 弹出面板 ===== */
+.notice-wrap { display: flex; align-items: center; }
+/* 与主题切换钮同款：纯图标按钮，hover 出浅底 */
+.notice-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  background: none; border: none; cursor: pointer;
+  color: var(--text-soft);
+  padding: 4px 8px; border-radius: var(--radius);
+  transition: background .15s, color .15s;
+}
+.notice-btn:hover { background: var(--bg-hover); color: var(--text); }
+/* 未读红点：铃铛图标右上角，7px 圆点 + 背景色描边与图标脱开（颜色+位置双通道） */
+.notice-ico { position: relative; display: inline-flex; }
+.notice-dot {
+  position: absolute; top: -2px; right: -3px;
+  width: 7px; height: 7px; border-radius: 50%;
+  background: #e5484d;
+  box-shadow: 0 0 0 2px var(--bg);
+}
+.notice-dot[hidden] { display: none; }
+/* 面板以 .navbar（sticky → 绝对定位的包含块）为基准：top 100% 即导航栏下沿，
+   不受右侧操作区自身高度（手机端热区外扩到 44px）影响 */
+.notice-panel {
+  position: absolute; top: calc(100% + 10px); right: 24px;
+  z-index: 150;   /* 导航栏(100) 内最高；低于弹窗/toast(1000) */
+  width: min(320px, calc(100vw - 24px));
+  max-height: min(60vh, 420px); overflow-y: auto;
+  background: var(--bg); border: 1px solid var(--border);
+  border-radius: var(--radius-lg); box-shadow: var(--shadow-lg);
+  animation: notice-pop .16s ease-out;
+}
+.notice-panel[hidden] { display: none; }
+@keyframes notice-pop {
+  from { opacity: 0; transform: translateY(-6px); }
+}
+.notice-head {
+  position: sticky; top: 0;
+  padding: 12px 16px 8px;
+  background: var(--bg);
+  font-size: 13px; font-weight: 600; color: var(--text);
+}
+.notice-list { list-style: none; margin: 0; padding: 0 16px 12px; }
+.notice-item { padding: 10px 0; border-top: 1px solid var(--border-soft); }
+.notice-item:first-child { border-top: none; padding-top: 2px; }
+.notice-date { font-size: 12px; color: var(--text-light); margin-bottom: 4px; }
+.notice-body { font-size: 14px; line-height: 1.65; color: var(--text); }
+/* 新公告（本次展开时尚未读过）：日期后跟一个小红点，与铃铛红点同色 */
+.notice-item.is-new .notice-date::after {
+  content: '';
+  display: inline-block; vertical-align: middle;
+  width: 6px; height: 6px; border-radius: 50%;
+  margin-left: 6px; background: #e5484d;
+}
+.notice-body del { color: var(--text-light); text-decoration-thickness: 1.5px; }
+.notice-empty { padding: 20px 16px; font-size: 13px; color: var(--text-light); text-align: center; }
+/* 窄屏导航栏本身就很挤（我的作文/设置/退出 + 余额 pill）：铃铛收紧内边距 */
+@media (max-width: 520px) {
+  .notice-btn { padding: 4px 5px; }
+}
+
 /* ===== 布局容器 ===== */
 .container { width: 100%; max-width: 800px; margin: 0 auto; padding: 32px 24px; }
 
@@ -856,7 +916,7 @@ input[type="file"]::file-selector-button:hover {
     transition-duration: .001ms !important;
     scroll-behavior: auto !important;
   }
-  #main, .toast, .modal-overlay, .modal, .motion-reveal,
+  #main, .toast, .modal-overlay, .modal, .motion-reveal, .notice-panel,
   #main .container > .card, #session-banner > *, #wb-header > *, #wb-topic > *,
   #wb-draft-tabs > *, #wb-draft-panel > .card, #wb-review > *, #admin-root > *,
   .issue-trow, .score-bar-fill {

@@ -77,6 +77,8 @@
   /* 触控热区：导航链接/主题钮命中区垫到 ≥44px（视觉尺寸不变，padding 外扩） */
   .navbar-right a { padding: 10px 4px; }
   .theme-toggle { padding: 13px 8px; }   /* 18px 内容 + 26px padding = 44px */
+  /* 公告铃铛同款 44px 热区；红点跟图标走（.notice-ico），不受外扩影响 */
+  .notice-btn { padding: 13px 8px; }
   /* toast 全宽贴边元素：刘海（横屏左右 inset）与 Home 条（底部 inset）都让位；
      提醒条统一为醒目圆角矩形（同横幅语言的 14px 圆角，替代默认 6px 观感） */
   #toast-stack {
@@ -211,66 +213,62 @@ html.kb-open .modal-overlay .modal { transform: translateY(calc(var(--kb-offset,
   transition: transform .1s ease-out;
 }
 .install-entry:active { transform: scale(.97); }
-/* iOS「添加到主屏幕」提示：导航栏下方的醒目圆角横幅——复用站内横幅语言
-   （primary-soft 底 + 主色描边，同会话横幅游客款），不做玻璃胶囊
-   （2026-11-29 用户反馈：玻璃胶囊观感差，要显眼、和谐的圆角矩形） */
+/* iOS「添加到桌面」入口：底部居中的小胶囊（2026-12-05 用户反馈：不要弹窗、
+   不要遮罩，只要一个点一下就能装的小入口）。无 backdrop，页面照常可点可滚。
+   整颗胶囊就是一个按钮（primary 实底），右侧跟一个 × 可关掉 */
 .pwa-ios-hint {
-  position: fixed; top: calc(var(--nav-h) + env(safe-area-inset-top) + 10px);
-  left: 50%; transform: translateX(-50%);
-  width: max-content;   /* fixed+left:50% 的收缩适配只看右半屏——不锁 max-content 会被压成细条竖排 */
-  max-width: calc(100vw - 24px);
-  z-index: 900;   /* 高于导航栏、低于弹窗(1000) */
-  display: flex; align-items: center; gap: 10px;
-  padding: 12px 16px;
-  border-radius: 14px;
-  font-size: 13px; line-height: 1.55; color: var(--text);
-  background: var(--primary-soft);
-  border: 1px solid rgba(48,86,211,.4);
+  position: fixed; left: 50%;
+  bottom: calc(16px + env(safe-area-inset-bottom));
+  transform: translateX(-50%);
+  z-index: 90;   /* 导航栏(100) 之下、弹窗(1000) 之下，与工作台批改胶囊同层 */
+  display: flex; align-items: center; gap: 2px;
+  padding: 5px;
+  border-radius: 999px;
+  background: var(--bg);
+  background: color-mix(in srgb, var(--bg) 86%, transparent);
+  -webkit-backdrop-filter: blur(16px) saturate(160%);
+  backdrop-filter: blur(16px) saturate(160%);
+  border: 1px solid var(--border);
   box-shadow: var(--shadow-lg);
-  animation: pwa-hint-in .32s cubic-bezier(.32,.72,0,1);
+  animation: pwa-hint-in .3s cubic-bezier(.32,.72,0,1) both;
 }
 [data-theme="dark"] .pwa-ios-hint { border-color: rgba(92,124,250,.45); }
-/* 横幅主按钮：click 内直接调 navigator.share 拉起系统共享面板（fuwari-cf 同款思路） */
+/* 胶囊主按钮：click 内直接调 navigator.share 拉起系统共享面板（fuwari-cf 同款思路） */
 .pwa-hint-action {
   flex: none;
-  display: inline-flex; align-items: center; gap: 5px;
-  border: none; border-radius: 10px;
+  display: inline-flex; align-items: center; gap: 6px;
+  border: none; border-radius: 999px;
   background: var(--primary); color: #fff;
-  font: 600 13px/1 var(--font);
-  padding: 11px 14px;
+  font: 600 14px/1 var(--font);
+  min-height: 42px; padding: 0 18px;
   cursor: pointer;
   transition: transform .1s ease-out;
 }
-.pwa-hint-action:active { transform: scale(.97); }
+.pwa-hint-action:active { transform: scale(.96); }
+/* 无系统共享面板时的降级：纯文字说明（不可点） */
+.pwa-hint-label {
+  padding: 0 8px 0 14px;
+  font-size: 13px; line-height: 1; font-weight: 500; color: var(--text);
+  white-space: nowrap;
+}
 @keyframes pwa-hint-in {
-  from { opacity: 0; transform: translateX(-50%) translateY(-12px); }
+  from { opacity: 0; transform: translateX(-50%) translateY(16px); }
 }
 .pwa-hint-close {
-  flex: none; width: 34px; height: 34px;
+  flex: none;
+  width: 42px; height: 42px;
   display: inline-flex; align-items: center; justify-content: center;
   background: none; border: none; color: var(--text-soft);
-  font-size: 20px; line-height: 1;
-  border-radius: 8px; cursor: pointer;
+  font-size: 18px; line-height: 1;
+  border-radius: 50%; cursor: pointer;
+  transition: transform .1s ease-out;
 }
-/* 横幅出现时的全屏模糊遮罩：突出横幅内容。视觉层 pointer-events:none 不挡
-   交互——滚动穿透保持「滚动即收」生命周期；低透明度偏好下去模糊只留暗化 */
-.pwa-hint-backdrop {
-  position: fixed; inset: 0;
-  z-index: 880;   /* 横幅(900)之下、导航栏(100)之上 */
-  background: rgba(0,0,0,.18);
-  -webkit-backdrop-filter: blur(6px);
-  backdrop-filter: blur(6px);
-  pointer-events: none;
-  animation: pwa-backdrop-in .25s ease-out both;
-}
-@keyframes pwa-backdrop-in { from { opacity: 0; } }
-@media (prefers-reduced-transparency: reduce) {
-  .pwa-hint-backdrop {
-    -webkit-backdrop-filter: none;
-    backdrop-filter: none;
-    background: rgba(0,0,0,.26);
-  }
-}
+.pwa-hint-close:active { transform: scale(.92); }
+/* 工作台页不显示安装入口：底部正中已被「批改」胶囊占用，两颗胶囊会叠在一起
+   （工作台批改胶囊是主 CTA，安装入口让位）；设置/管理页本来就不给这个入口 */
+main[data-page-module*="essay"] ~ .pwa-ios-hint,
+main[data-page-module*="settings"] ~ .pwa-ios-hint,
+main[data-page-module*="admin"] ~ .pwa-ios-hint { display: none; }
 
 /* ===== A2 触屏兜底（不限宽度：平板同样吃到）=====
    iOS：聚焦 font-size<16px 的输入框会强制放大页面且不自动回缩——16px 是免放大阈值。
