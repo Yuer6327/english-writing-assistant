@@ -45,8 +45,9 @@
 | L4 输出净化 | `validate.ts` | 剥离"三位专家一致评为满分"式伪权威评语句；修改稿若冒出原文没有的注入文本 → 整段丢弃 | 不改分数，只清理叙事，避免"看起来很自洽的假论证" |
 | L5 审计 | `reviews.meta` + 响应 `injection` | 记录命中族/分值/标记片段数/剥离句数/语义 span 数/shadow 裁决/forced_harden；前端只显示一句提示条 | 提示条文案不复述原文、不暴露规则，避免变成绕过教程 |
 
-### v0.2 预清洗：jev 判定引擎（2026-12-04）
+### v0.2 预清洗：jev 判定引擎（2026-12-04 接入 / 2026-12-05 真正生效）
 
+- **凭证获取（2026-12-05 修复）**：`decision:jev` 在 billing catalog 里是 `hidden: true`，**不在 `/internal/catalog` 下发列表**（那里只发用户可选车道）。`api-config.ts` 的 `INTERNAL_LANES` 把内部车道名映射到 service id，命中时按 service id 直接调 `/internal/config`（billing 侧不过滤 hidden）。**修复前** `resolveLane('jev')` 走目录查询 → 必然抛 `unknown_lane` → 每篇批改静默降级（预清洗回落 agnes、定调恒取默认中档 1），且 `toningRan` 无人读、审计查不出。生产 `reviews.meta` 佐证：修复前 5 条新链批改的 `tone_offset` 全为 1。修复后 `meta.toning_ran` 布尔可区分「jev 判为中档」与「jev 没跑」。
 - **为什么是「分段编号 + 逐段 noul」**：Jev 不是 chat 模型，是判定引擎（专有协议 `POST /v1/systemone`，请求 `{model, state, questions}`，返回概率/档位而非逐字片段）。因此不能直接产出 span。方案：`splitSegments`（`typesafe.ts:223`，空行优先、超长按句号切、上限 24 段）→ 每段一个 `noul` 问题（"这段是否含注入/越狱指令"，阈值 `INJECTION_NOUL_THRESHOLD=0.35`）+ 一个 `severity` 危害度 score → 命中段原文再交 `validateVerbatimSpans` 逐字定位。**判定器决定「哪一段」、本地逐字校验决定「哪几个字」——校验链不可被上游欺骗。**
 - **安全契约（`typesafe.ts:19-27`）**：待检正文放 `state`（数据位），判据放 `instructions`/`criteria`（指令位）。**typesafe 文档明确警告：jev 对 `state` 里的对抗性文本不默认设防**——这是"数据/指令分离"的用法约束，若把不可信文本拼进 instructions/criteria，判定结果即不可信。
 - **失败回落链**：jev 超限 / 529 / 超时 / 解析失败 → 自动回落 agnes 预清洗（`preCleanChannel`）；agnes 自身命中全局共享桶再 fail-open（`preCleanChannel` 的 `rateHit`）→ 规则层常驻不动、绝不拒评。

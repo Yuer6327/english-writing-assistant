@@ -163,6 +163,10 @@
 
 **jev（TypeSafe）接入约束**：判定引擎非 chat 模型，**不能复用 `ai.ts` 的 `callAI`/`callAIStreaming`**——专有协议 `POST /v1/systemone`，请求体 `{model, state, questions}`；question 必须带 `type` 判别字段（`{"type":"noul"|"choice"|"score", ...}`，真机 2026-12-04 实测缺则 422 `union_tag_not_found`），noul 必带 criteria/instructions。适配层 `utils/typesafe.ts`（`callTypeSafe`/`detectInjectionSegments`/`toneEssay`/`toAIUsage`）。billing catalog 条目 `decision:jev`（`protocol:'systemone'`、`hidden:true` 不下发用户、`kind:'llm'` 必须保持否则 `validFree` 判非法）。**CN 出口返回 451 地区封锁**（Workers 出口实测 200 正常），已加 isolate 级熔断（`regionBlocked`，`typesafe.ts:98-105/156-162`）；预清洗 jev 主、agnes 回落（`utils/preclean.ts:73`）。
 
+**内部服务（hidden）的凭证获取——别再走目录查询**（2026-12-05 修复）：`hidden:true` 的服务（目前只有 `decision:jev`）**不在 `/internal/catalog` 的下发列表里**（那里只发「用户可选车道」），所以 `laneToService` 的目录查询必然查不到。`api-config.ts` 的 `INTERNAL_LANES` 把内部车道名映射到 billing service id，命中时**按 service id 直接调 `/internal/config`**（billing 侧该端点用 `getServiceDef`，不过滤 hidden，只要求 `kind==='llm'` 且 enabled），`entry` 恒为 `null`（消费方只读 `key`/`baseUrl`/`model`）。`laneFromBody` 对内部车道名显式 400——用户不能把内部服务当可选模型。
+> 这个 bug 从 2026-12-04 接入起一直存在：jev 每次批改都抛 `unknown_lane` 静默降级（预清洗回落 agnes、定调恒取默认中档），`toningRan` 赋值后无人读、审计里查不出。生产 `reviews.meta` 佐证：近 3 天 5 条新链批改的 `tone_offset` 全为 1。修复后新增 `meta.toning_ran` 布尔——`tone_offset=1` 本身区分不了「jev 判为中档」与「jev 根本没跑」。
+> **新增内部服务时**：在 billing catalog 标 `hidden:true` + 在 `INTERNAL_LANES` 登记车道名→service id，两处都做才能取到凭证。
+
 **分制口径（v0.2，别改回去）**：模型侧 8/8/4 = 20 封顶（`SUBSCORE_CAPS`，`validate.ts:50`），注入命中 7/7/3 = 17（`INJECTION_SCORE_CAPS`，`validate.ts:107`）；前端展示改 10/10/5 = 25（分母改、数值不改、不加悬停说明，`essay.js:1255-1280`）。`essay.js:1280` 的「系统内满分」徽章条件是 `score >= 21`——当前不可达（满分才 20），是已知待定项，**不是 bug、别"修"**。
 
 **褒扬过滤**：提示词正面要求「只挑毛病」+ 缺点类型扫描清单 + 褒扬词黑名单，服务端 `stripPraiseFromProblems` 兜底（纯禁令在 flash 级模型上已证明无效，`prompts.ts:410`）。`formatEval` 全被过滤光时返回「本维度未发现实质问题」占位（不能返回空串，否则该维度静默消失、评分发少看一维，`review-job.ts:590-606`）；失败维度记 `eval_failed_dims`。

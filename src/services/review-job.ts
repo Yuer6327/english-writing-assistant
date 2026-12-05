@@ -107,6 +107,9 @@ export interface ReviewChainState {
   /** v0.2 P3 审计：是否走新链（默认模板才走）/ 定调偏移 / 两发分差 / 是否仲裁 / 拿到评价的维度数 */
   chainV2?: boolean;
   toneOffset?: number;
+  /** jev 定调是否真的跑成功（2026-12-05 补）：tone_offset=1 时无法区分「jev 判为中档」
+   *  与「jev 根本没跑、取了默认中档」，必须单独记一个布尔。 */
+  toningRan?: boolean;
   twoShotDiff?: number | null;
   arbitrated?: boolean;
   evaluationDims?: number;
@@ -1056,6 +1059,7 @@ ${agreedArg ? `- argumentation：has_examples = ${agreedArg.has_examples}，has_
     // v0.2 P3 审计字段
     state.chainV2 = useNewChain;
     state.toneOffset = toneOffset;
+    state.toningRan = toningRan;
     state.twoShotDiff = twoShotDiff;
     state.arbitrated = arbitrated;
     state.evaluationDims = Object.keys(evaluations).length;
@@ -1165,6 +1169,8 @@ export async function persistReview(
     // v0.2 P3 新链审计：是否走新链 / 定调档位 / 两发分差 / 是否仲裁
     chain_v2: chain.chainV2 ?? undefined,
     tone_offset: chain.toneOffset ?? undefined,
+    // jev 定调是否真的跑成功（tone_offset=1 本身区分不了「jev 判中档」与「jev 没跑」）
+    toning_ran: chain.toningRan ?? undefined,
     two_shot_diff: chain.twoShotDiff ?? undefined,
     arbitrated: chain.arbitrated ?? undefined,
     evaluation_dims: chain.evaluationDims ?? undefined,

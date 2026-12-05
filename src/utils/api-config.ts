@@ -30,6 +30,21 @@ export const HARDCODED_LANES: Record<string, string> = {
   byok: 'byok',
 };
 
+/**
+ * 内部服务（billing catalog 里 `hidden: true`，**不下发**给客户端的车道）→ billing 服务 id。
+ * 这类服务不在 `/internal/catalog` 的下发列表里（那里只发「用户可选车道」），
+ * 所以不能走 `laneToService` 的目录查询——必须按 service id 直接调 `/internal/config`
+ * （billing 侧该端点用 `getServiceDef`，不过滤 hidden，只要求 kind='llm' 且 enabled）。
+ *
+ * 2026-12-05 修复：此前 `resolveLane(env, userId, 'jev')` 走目录查询，而 jev 的
+ * id 是 `decision:jev`、lane 是 `jev`、且整条 hidden → 目录里查不到 → 抛 unknown_lane
+ * → 每次批改静默降级（预清洗回落 agnes、定调恒取默认中档）。生产 reviews.meta 佐证：
+ * 近 3 天 5 条新链批改的 tone_offset 全部为 1，0 档 / 2 档为 0。
+ */
+export const INTERNAL_LANES: Record<string, string> = {
+  jev: 'decision:jev',
+};
+
 // ── 公用免费 API（Agnes）——常量保留（lane='agnes' 的端点覆盖 + 设置页展示用）──
 export const AGNES_BASE_URLS = [
   'https://apihub.agnes-ai.cn/v1',   // 中国大陆（Workers 出网实际能通）
@@ -306,13 +321,19 @@ export async function defaultReviewLane(env: Env, userId: string): Promise<Lane>
   }
 }
 
-/** 车道 → 服务 id：硬编码车道直查；目录车道查 catalog（enabled 校验，归一为短名）。
+/** 车道 → 服务 id：硬编码车道直查；内部服务按 id 直取；目录车道查 catalog（enabled 校验，归一为短名）。
  *  目录拉取失败时目录车道上抛（由调用方 aiConfigFail 兜底）；
  *  未知车道抛 400 unknown_lane，停用车道抛 409 model_disabled。 */
 async function laneToService(env: Env, lane: Lane): Promise<{ serviceId: string; entry: CatalogEntry | null }> {
   // Object.hasOwn 防原型链键（'constructor'/'hasOwnProperty' 等会 truthy 命中）
   const hardcoded = Object.hasOwn(HARDCODED_LANES, lane) ? HARDCODED_LANES[lane] : undefined;
   if (hardcoded) return { serviceId: hardcoded, entry: null };
+  // 内部服务（hidden，不在 /internal/catalog 下发列表里）：按 service id 直取 config，
+  // 不查目录（目录里必然查不到 → 旧行为是抛 unknown_lane 静默降级）。
+  // entry 恒为 null：消费方（typesafe.ts / preclean.ts）只读 key/baseUrl/model。
+  // 启停由 billing 的 /internal/config 判定（enabled=false → 409 model_disabled）。
+  const internal = Object.hasOwn(INTERNAL_LANES, lane) ? INTERNAL_LANES[lane] : undefined;
+  if (internal) return { serviceId: internal, entry: null };
   let entries: CatalogEntry[];
   try {
     entries = await getCatalog(env);
@@ -384,6 +405,12 @@ export async function laneFromBody(env: Env, userId: string, modelId: unknown): 
   const v = typeof modelId === 'string' ? modelId : null;
   if (!v) return defaultReviewLane(env, userId);
   if (Object.hasOwn(HARDCODED_LANES, v)) return v;
+  // 内部服务（jev 等）绝不能被用户当成可选车道：它们不在目录里（hidden），
+  // 落到下面的「未知车道 → 回落默认」虽然也不会误解析，但那是巧合而非契约。
+  // 显式 400 让「前端/接口调用方误传内部车道名」立刻暴露，而不是静默换成默认车道。
+  if (Object.hasOwn(INTERNAL_LANES, v)) {
+    throw new billing.BillingError(`未知模型通道：${v}`, 400, 'unknown_lane');
+  }
   let entries: CatalogEntry[];
   try {
     entries = await getCatalog(env);

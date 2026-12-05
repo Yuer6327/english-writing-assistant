@@ -127,8 +127,13 @@ const KIMI_ENTRY = {
 };
 const FREE_ENTRY = { ...KIMI_ENTRY, id: 'llm:internai-flash', lane: 'free', tier: 'free', fixedTemperature: null, price: null, guestAllowed: true };
 
-/** 假 billing：按脚本返回目录 / 钱包 / BYOK 状态 */
-function fakeEnv({ paidDefaultLane = 'kimi', balance = 100_000, byok = false, kimiEnabled = true, walletThrows = false, catalogThrows = false } = {}) {
+/** 假 billing：按脚本返回目录 / 钱包 / BYOK 状态 / 内部服务 config */
+function fakeEnv({
+  paidDefaultLane = 'kimi', balance = 100_000, byok = false, kimiEnabled = true,
+  walletThrows = false, catalogThrows = false,
+  // 内部服务（jev）：'ok' 可用 / 'no_key' 未配密钥（503）/ 'disabled' 已停用（409）
+  jev = 'ok',
+} = {}) {
   const services = [FREE_ENTRY, { ...KIMI_ENTRY, enabled: kimiEnabled }];
   return {
     env: { WRITING_INTERNAL_TOKEN: 't', BILLING: {} },
@@ -137,6 +142,7 @@ function fakeEnv({ paidDefaultLane = 'kimi', balance = 100_000, byok = false, ki
       const u = String(url);
       if (u.includes('/internal/catalog')) {
         if (catalogThrows) throw new Error('billing down');
+        // ⚠️ jev 不在目录里：billing 的 /internal/catalog 过滤 hidden（这正是 2026-12-05 那个 bug 的成因）
         return { services, defaults: { defaultLane: 'free', freeServiceId: 'llm:internai-flash', paidDefaultLane } };
       }
       if (u.includes('/internal/wallet/')) {
@@ -144,6 +150,18 @@ function fakeEnv({ paidDefaultLane = 'kimi', balance = 100_000, byok = false, ki
         return { balance };
       }
       if (u.includes('/internal/byok/')) return { configured: byok };
+      // 内部服务按 service id 直取（billing 的 /internal/config 用 getServiceDef，不过滤 hidden）
+      if (u.includes('/internal/config/')) {
+        if (u.includes('decision%3Ajev') || u.includes('decision:jev')) {
+          if (jev === 'no_key') return { __status: 503, error: '服务端未配置 JEV_API_KEY', code: 'secret_missing' };
+          if (jev === 'disabled') return { __status: 409, error: '该模型暂不可用', code: 'model_disabled' };
+          return {
+            provider: 'typesafe', key: 'jev-key', baseUrl: 'https://api.typesafe.ai',
+            model: 'jev-latest', vision: null, protocol: 'systemone',
+          };
+        }
+        throw new Error(`unexpected config ${u}`);
+      }
       throw new Error(`unexpected ${u}`);
     },
   };
@@ -152,7 +170,16 @@ function fakeEnv({ paidDefaultLane = 'kimi', balance = 100_000, byok = false, ki
 // 改为给 env.BILLING.fetch 注入（生产路径）
 function withBilling(opts) {
   const f = fakeEnv(opts);
-  f.env.BILLING = { fetch: async (url) => new Response(JSON.stringify(await f.fetch(url)), { status: 200, headers: { 'content-type': 'application/json' } }) };
+  f.env.BILLING = {
+    fetch: async (url) => {
+      const body = await f.fetch(url);
+      if (body && typeof body.__status === 'number') {
+        const { __status, ...rest } = body;
+        return new Response(JSON.stringify(rest), { status: __status, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+    },
+  };
   return f.env;
 }
 const U = 'user-1';
@@ -229,8 +256,63 @@ check('aiCallOpts(null) = undefined（硬编码车道）', ac.aiCallOpts(null) =
 const bad = ac.aiCallOpts({ ...KIMI_ENTRY, fixedTemperature: null });
 check('fixedTemperature=null → 不下发', bad?.fixedTemperature === undefined);
 
-// ── G. 目录整体不可用（放最后：失败负缓存 30s 会污染后续用例）──
-console.log('\n=== G. 目录不可用 ===');
+// ── G. 内部服务 jev（2026-12-05 修复：hidden 服务不能走目录查询）──
+console.log('\n=== G. 内部服务 jev 解析 ===');
+{
+  // 回归：修复前 resolveLane('jev') 查目录 → 目录里没有 hidden 的 jev → 抛 unknown_lane
+  //       → 每次批改静默降级（预清洗回落 agnes、定调恒取默认中档）。
+  ac.invalidateCatalogCache();
+  const cfg = await ac.resolveLane(withBilling({ jev: 'ok' }), U, 'jev', { consumeAgnesSlot: false });
+  check('jev 可用 → 解析成功（key/baseUrl/model 齐备）',
+    cfg.key === 'jev-key' && cfg.baseUrl === 'https://api.typesafe.ai' && cfg.model === 'jev-latest',
+    JSON.stringify({ key: cfg.key, baseUrl: cfg.baseUrl, model: cfg.model }));
+  check('jev 的 serviceId = decision:jev', cfg.serviceId === 'decision:jev');
+  check('jev 的 protocol = systemone（billing 下发）', cfg.protocol === 'systemone');
+  check('jev 的 entry = null（不在目录里；消费方只读 key/baseUrl/model）', cfg.entry === null);
+  check('jev 不被 Agnes 共享桶拦截（provider=typesafe）', cfg.provider === 'typesafe');
+
+  // 用户不能把内部车道当可选模型：显式传 'jev' 必须 400（放在最前，避开目录负缓存）
+  ac.invalidateCatalogCache();
+  let err = null;
+  try { await ac.laneFromBody(withBilling({}), U, 'jev'); } catch (e) { err = e; }
+  check('用户显式传 model_id=jev → 400 unknown_lane（内部服务不可选）', err?.status === 400 && err?.code === 'unknown_lane', err ? `${err.status} ${err.code}` : '未抛');
+  // 用 service id 也绕不过（目录里没有 → 回落默认车道）
+  ac.invalidateCatalogCache();
+  check('用户显式传 decision:jev → 回落默认车道（不解析成内部服务）',
+    (await ac.laneFromBody(withBilling({ balance: 0 }), U, 'decision:jev')) === 'free');
+
+  // 未配密钥 / 已停用：billing 503 / 409 → resolveLane 上抛（调用方 catch 后回落 agnes）。
+  // ⚠️ getConfigCached 有「失败回退过期缓存」（stale grace，所有车道共有、不区分错误码，
+  //    注释：billing 短暂宕机不中断链路，代价是 5min 内的旧凭证）。所以必须先清 config 缓存
+  //    才能观察到上抛——这同时如实记录了「jev 停用后 ≤5min 内仍会用旧凭证」的既有语义。
+  const clearConfigCache = () => ac.invalidateServiceConfig();
+  clearConfigCache();
+  err = null;
+  try { await ac.resolveLane(withBilling({ jev: 'no_key' }), U, 'jev', { consumeAgnesSlot: false }); } catch (e) { err = e; }
+  check('jev 未配密钥 → 上抛 503 secret_missing（调用方回落）', err?.status === 503 && err?.code === 'secret_missing', err ? `${err.status} ${err.code}` : '未抛');
+
+  // 已停用：billing 409
+  clearConfigCache();
+  err = null;
+  try { await ac.resolveLane(withBilling({ jev: 'disabled' }), U, 'jev', { consumeAgnesSlot: false }); } catch (e) { err = e; }
+  check('jev 已停用 → 上抛 409 model_disabled（调用方回落）', err?.status === 409 && err?.code === 'model_disabled', err ? `${err.status} ${err.code}` : '未抛');
+
+  // 既有语义（所有车道共有，非 jev 特有）：有旧凭证时 409 也回退旧缓存 → 停用生效延迟 ≤5min
+  clearConfigCache();
+  await ac.resolveLane(withBilling({ jev: 'ok' }), U, 'jev', { consumeAgnesSlot: false });   // 先写入缓存
+  const stale = await ac.resolveLane(withBilling({ jev: 'disabled' }), U, 'jev', { consumeAgnesSlot: false });
+  check('已有旧凭证时停用 → 回退旧缓存（既有 stale grace 语义，非 jev 特有）', stale.key === 'jev-key');
+
+  // 目录不可用时 jev 仍可解析（它不查目录）——修复的关键收益之一。
+  // ⚠️ 放在 H 段最后：目录失败有 30s 模块级负缓存，会让下面查目录的用例全部 503。
+  ac.invalidateCatalogCache();
+  const cfgDown = await ac.resolveLane(withBilling({ jev: 'ok', catalogThrows: true }), U, 'jev', { consumeAgnesSlot: false });
+  check('目录不可用时 jev 仍能解析（不依赖目录）', cfgDown.key === 'jev-key');
+}
+
+// ── H. 目录整体不可用（必须放最后：目录失败有 30s 模块级负缓存，invalidateCatalogCache
+//     只清快照不清负缓存，会让后续所有查目录的用例 503）──
+console.log('\n=== H. 目录不可用 ===');
 e = freshEnv({ balance: 100_000, catalogThrows: true });
 check('目录不可用 → free（getCatalogDefaults 回落，无付费默认）', await ac.defaultReviewLane(e, U) === 'free');
 check('defaultLane 目录不可用 → free（免费链路必须可用）', await ac.defaultLane(e, U) === 'free');
