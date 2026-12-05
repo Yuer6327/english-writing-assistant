@@ -62,6 +62,9 @@ const laneInfo = { models: [], byokConfigured: false, loaded: false, balance: nu
 let reviewLane = null;       // 批改上次选择（内存记忆）
 let polishLane = null;       // 精修上次选择
 let lastCharge = null;       // { reviewId, points, lane } 本次批改消耗（renderReview 展示）
+/** 用户是否手动改过模型下拉（本次进页内）。false = 当前选中值是 defaultLane() 算出来的，
+ *  付费默认车道 402 时允许自动回落免费通道；true = 显式选择，402 照常报错（2026-12-05）。 */
+const laneExplicit = { review: false, polish: false };
 
 /** 免费通道兜底显示名（billing 目录不可用/游客未拉目录时用；正常以平台下发的 free_lane_name 为准） */
 const FREE_LANE_NAME = '免费通道';
@@ -101,7 +104,11 @@ function longcatLeft() {
 /** 默认车道：由服务端 catalog 默认值下发（platform.default_lane），缺省免费通道。
  *  **游客恒为免费通道**：全局默认可能是付费/BYOK 车道，游客没有这些选项（目录也不拉），
  *  直接把 select 的 value 设成不存在的车道会让「显示第一项、提交空值」错位。
- *  BYOK / 付费档需登录后显式选择。 */
+ *  BYOK / 付费档需登录后显式选择。
+ *  2026-12-05：登录用户余额>0 且平台配了 paid_default_lane 时默认走该付费车道
+ *  （与服务端 defaultReviewLane 同规则，保证下拉显示与实际提交一致）。余额取
+ *  laneInfo.balance（/api/billing/me，45s 读缓存，展示级）——服务端用实时余额做权威判定，
+ *  短暂不一致由 402 自动回落兜底。BYOK 用户不参与（自带 Key 不计次）。 */
 function defaultLane() {
   if (isGuest) return 'free';
   const v = platform?.default_lane || 'free';
@@ -110,6 +117,9 @@ function defaultLane() {
   if (v === 'free' && laneInfo.byokConfigured) return 'byok';
   // 默认 BYOK 但用户没配 Key：选项不会渲染，必须回落免费通道（否则 select value 为空）
   if (v === 'byok' && !laneInfo.byokConfigured) return 'free';
+  // 余额>0 且平台配了付费默认车道 → 该车道（未配 Key 的 BYOK 用户已在上面返回 byok）
+  const paid = platform?.paid_default_lane;
+  if (!laneInfo.byokConfigured && paid && typeof laneInfo.balance === 'number' && laneInfo.balance > 0) return paid;
   return v;
 }
 
@@ -120,6 +130,23 @@ function isKnownLane(v) {
   if (v === 'byok') return laneInfo.byokConfigured;
   return v === 'free' || laneInfo.models.some(m => m.lane === v);
 }
+
+/** 付费默认车道在余额不足时是否允许自动回落免费通道重试（2026-12-05）。
+ *  只在「用户没手动选过模型」且「平台配的付费默认车道」上为 true：
+ *   · 显式选了付费车道 → false（尊重选择，402 照常弹充值引导）
+ *   · 车道不是平台付费默认（比如用户上次记忆的 deepseek）→ false
+ *  回落会走免费通道门禁、消耗一次免费额度，由调用方 toast 说明。 */
+function canFallbackToFree(lane, scope) {
+  return !laneExplicit[scope] && !!platform?.paid_default_lane && lane === platform.paid_default_lane;
+}
+
+/** 模型下拉被用户手动改动 → 记为显式选择（模块顶层一次性委托，切页/重渲染都生效） */
+document.addEventListener('change', (e) => {
+  const t = e.target;
+  if (!t || t.tagName !== 'SELECT') return;
+  if (t.id === 'review-model-select') laneExplicit.review = true;
+  else if (t.id === 'polish-model-select') laneExplicit.polish = true;
+});
 
 /** 剩余免费次数徽标文案 */
 function remainingLabel() {
@@ -289,6 +316,8 @@ export async function init() {
   laneInfo.byokConfigured = false;
   reviewLane = null;
   polishLane = null;
+  laneExplicit.review = false;
+  laneExplicit.polish = false;
   lastCharge = null;
   renderedFp = null; // 模块实例跨切页存活：指纹簿记必须随本次进页重置（否则 fp 短路会吃掉冷启动渲染）
 
@@ -872,7 +901,7 @@ async function runReview(e) {
   const essayId = state.essay.id;
   setPanelControlsLocked(btn, true);
   const selectEl = document.getElementById('review-model-select');
-  const lane = selectEl ? selectEl.value : defaultLane();
+  let lane = selectEl ? selectEl.value : defaultLane();
   reviewLane = lane;   // 记忆本次选择（内存）
   const markerKey = `pending-review:${d.id}`;
   // v0.2 P2/P3（2026-12-05）：立刻在批改区顶部（正文下方）平滑展开评分员卡片，展开后自动平滑滚到
@@ -887,8 +916,20 @@ async function runReview(e) {
     localStorage.setItem(markerKey, JSON.stringify({ started_at: Date.now(), previous_review_id: latestReview(d)?.id ?? null, essayId }));
     // P2（2026-11-28）：批改跑在 Cloudflare Workflow 里——提交即 202，前端轮询任务状态。
     // 断开连接/关闭页面不再取消批改，结果真正自动保存（resumePendingReview 可恢复）。
-    const submit = await api.submitReview(d.id, lane);
+    let submit = await api.submitReview(d.id, lane);
     if (gen !== generation) return;
+    // 付费默认车道余额不足（402）：用户没手动选过模型 → 自动改用免费通道重试一次。
+    // 只此一种情况回落；显式选付费车道仍走下面的 402 弹窗（尊重选择）。
+    if (submit.status === 402 && canFallbackToFree(lane, 'review')) {
+      toast('余额不足以使用默认付费模型，已改用免费通道（本次消耗 1 次免费额度）', 'info');
+      lane = 'free';
+      reviewLane = lane;
+      if (selectEl) selectEl.value = 'free';
+      // 下拉显示的是免费通道，但用户没手动选过：保持非显式，下次余额恢复仍可默认回付费车道
+      laneExplicit.review = false;
+      submit = await api.submitReview(d.id, lane);
+      if (gen !== generation) return;
+    }
     if (submit.status >= 400) {
       const res = submit.body || {};
       // 撞并发锁（P1）：后端带在飞任务信息 → 订阅它，完成后自动展示，不再让用户干等后盲试
@@ -2050,18 +2091,32 @@ function openPolishModal(fragment) {
     const d = activeDraft();
     if (!d) return;
     const selectEl = modal.querySelector('#polish-model-select');
-    const lane = selectEl ? selectEl.value : defaultLane();
+    let lane = selectEl ? selectEl.value : defaultLane();
     polishLane = lane;
     const gen = generation;
     busyButton(btn, '精修中', '约 1 分钟');
     try {
-      const res = await api.polish(state.essay.id, {
+      // 付费默认车道余额不足（402）且用户没手动选过模型 → 自动改用免费通道重试一次
+      //（精修不占免费次数；显式选付费车道仍照常弹充值引导）
+      const submitPolish = (l) => api.polish(state.essay.id, {
         mode: 'fragment',
         fragment,
         instruction: modal.querySelector('#polish-instruction').value.trim(),
         draft_id: d.id,
-        model_id: lane,
+        model_id: l,
       });
+      let res;
+      try {
+        res = await submitPolish(lane);
+      } catch (err) {
+        if (err.code !== 'insufficient_balance' || !canFallbackToFree(lane, 'polish')) throw err;
+        toast('余额不足以使用默认付费模型，已改用免费通道', 'info');
+        lane = 'free';
+        polishLane = lane;
+        if (selectEl) selectEl.value = 'free';
+        laneExplicit.polish = false;
+        res = await submitPolish(lane);
+      }
       if (gen !== generation || modal !== wbModalEl) return;
       const chargeNote = res.points_charged > 0
         ? `<div class="muted" style="font-size:12px;margin-bottom:8px">本次消耗 ${(res.points_charged / 10000).toFixed(2)} credit</div>` : '';
@@ -2158,19 +2213,39 @@ async function runFullRewrite(e) {
   setPanelControlsLocked(btn, true);
   // 与批改共用面板上的模型选择器（同一按钮行）
   const selectEl = document.getElementById('review-model-select');
-  const lane = selectEl ? selectEl.value : defaultLane();
+  let lane = selectEl ? selectEl.value : defaultLane();
   reviewLane = lane;
   busyButton(btn, '润色中', '约 1 分钟');
   let res;
   try {
     res = await api.polish(essayId, { mode: 'full', draft_id: d.id, model_id: lane });
   } catch (err) {
-    if (gen === generation) {
-      if (!handleBillingError(err)) toast(err.message, 'error');
-      idleButton(btn);
-      setPanelControlsLocked(btn, false);
+    // 付费默认车道余额不足（402）且用户没手动选过模型 → 自动改用免费通道重试一次
+    //（润色不占免费次数；显式选付费车道仍照常弹充值引导）
+    if (err.code === 'insufficient_balance' && canFallbackToFree(lane, 'review')) {
+      toast('余额不足以使用默认付费模型，已改用免费通道', 'info');
+      lane = 'free';
+      reviewLane = lane;
+      if (selectEl) selectEl.value = 'free';
+      laneExplicit.review = false;
+      try {
+        res = await api.polish(essayId, { mode: 'full', draft_id: d.id, model_id: lane });
+      } catch (err2) {
+        if (gen === generation) {
+          if (!handleBillingError(err2)) toast(err2.message, 'error');
+          idleButton(btn);
+          setPanelControlsLocked(btn, false);
+        }
+        return;
+      }
+    } else {
+      if (gen === generation) {
+        if (!handleBillingError(err)) toast(err.message, 'error');
+        idleButton(btn);
+        setPanelControlsLocked(btn, false);
+      }
+      return;
     }
-    return;
   } finally {
     pendingOps.delete(key);
     if (gen === generation && !btn.isConnected && activeDraftId === d.id) renderDraftPanel();

@@ -199,6 +199,16 @@ function thinkingBodyFor(model: string, opts?: AICallOpts): Record<string, unkno
   return /^LongCat/i.test(model) ? { thinking: { type: 'disabled' } } : {};
 }
 
+/** 请求体里的 temperature：目录下发 fixedTemperature 时**无条件覆盖**调用方传的值
+ *  （上游只接受特定几档，如 kimi-k3.1-pro 只接受 {0, 0.6, 1}，其余 400）。
+ *  未配置时保持既有行为（调用方传值 ?? json 0.3 / 纯文本 0.7）。
+ *  非有限值（NaN/Infinity）视为未配置——目录字段坏形状不能把请求打成非法 JSON。 */
+function temperatureFor(requested: number | undefined, json: boolean, opts?: AICallOpts): number {
+  const fixed = opts?.fixedTemperature;
+  if (typeof fixed === 'number' && Number.isFinite(fixed)) return fixed;
+  return requested ?? (json ? 0.3 : 0.7);
+}
+
 /** callAI 返回值：内容 + 成功那次的 token 用量（计费结算用）。
  *  缓存命中/未命中是 DeepSeek 的实际计费维度（命中价远低于未命中），逐次透传给结算。 */
 export interface AIResult {
@@ -244,6 +254,10 @@ export interface AICallOpts {
   /** 思考强度（InternAI 等 OpenAI 风格上游）：顶层 reasoning_effort。
    *  与 thinking 互斥；深度调用由 catalog entry.reasoningEffort 下发。 */
   reasoningEffort?: 'low' | 'high' | 'xhigh' | 'max';
+  /** 固定 temperature（catalog entry.fixedTemperature 下发）：上游只接受特定几档时用，
+   *  覆盖调用方传的 temperature（kimi-k3.1-pro 只接受 {0, 0.6, 1}，其余 400）。
+   *  缺省 = 不覆盖，调用方传什么发什么（既有行为）。 */
+  fixedTemperature?: number;
   /** 上游不稳，失败不重试（catalog noRetry，避免双倍上游计费）：跳过 response_format
    *  回退重试与限流后同端点重试（端点间 failover 保留） */
   noRetry?: boolean;
@@ -467,7 +481,7 @@ export async function callAIStreaming(
             ...(systemPrompt ? [{ role: 'system', content: systemPrompt }] : []),
             { role: 'user', content: contentParts && contentParts.length > 0 ? contentParts : userPrompt },
           ],
-          temperature: temperature ?? 0.3,
+          temperature: temperatureFor(temperature, json, opts),
           ...(maxTokens ? { max_tokens: maxTokens } : {}),
           ...thinkingBodyFor(model, opts),
           stream: true,
@@ -618,7 +632,7 @@ async function callAIFetch(
           ...(systemPrompt ? [{ role: 'system', content: systemPrompt }] : []),
           { role: 'user', content: userContent },
         ],
-        temperature: temperature ?? (json ? 0.3 : 0.7),
+        temperature: temperatureFor(temperature, json, opts),
         ...(json ? { response_format: { type: 'json_object' } } : {}),
         ...(maxTokens ? { max_tokens: maxTokens } : {}),
         ...thinkingBodyFor(model, opts),

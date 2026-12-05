@@ -178,6 +178,8 @@ export interface CatalogEntry {
   sortOrder: number;
   /** 运行时自定义服务（管理员新增）；自定义 baseUrl 不做 provider 端点覆盖 */
   custom?: boolean;
+  /** 固定 temperature（上游只接受特定几档时用，见 ADMIN-CONFIG.md §1.1.2）；null/缺省 = 不设 */
+  fixedTemperature?: number | null;
   price: { inputHitPer1k: number; inputMissPer1k: number; outputPer1k: number } | null; // 微积分/1k；null=免费
 }
 
@@ -187,21 +189,31 @@ export async function catalog(env: Env): Promise<CatalogEntry[]> {
   return d.services;
 }
 
-/** 目录默认项（默认车道 / 免费服务 id）。管理员可在 /admin 页调整。 */
-export interface CatalogDefaults { defaultLane: string; freeServiceId: string; }
+/** 目录默认项（默认车道 / 免费服务 id / 付费默认车道）。管理员可在 /admin 页调整。 */
+export interface CatalogDefaults {
+  defaultLane: string;
+  freeServiceId: string;
+  /** 余额>0 的登录用户未显式选择模型时的默认车道；空串/缺省 = 无此规则（见 ADMIN-CONFIG.md §1.1.1） */
+  paidDefaultLane?: string;
+}
 
 /** 目录 + 默认项一次取回（api-config 的 5min 缓存用）。旧版 billing 无 defaults 字段时回落推导 */
 export async function catalogWithDefaults(
   env: Env,
 ): Promise<{ services: CatalogEntry[]; defaults: CatalogDefaults }> {
-  const d = await call<{ services: CatalogEntry[]; defaults?: CatalogDefaults }>(env, '/internal/catalog');
+  const d = await call<{ services: CatalogEntry[]; defaults?: Partial<CatalogDefaults> }>(env, '/internal/catalog');
   const services = Array.isArray(d.services) ? d.services : [];
   const free = services.find(s => s.lane === 'free');
   return {
     services,
     defaults: d.defaults && typeof d.defaults.defaultLane === 'string'
-      ? d.defaults
-      : { defaultLane: 'free', freeServiceId: free?.id ?? 'llm:internai-flash' },
+      ? {
+        defaultLane: d.defaults.defaultLane,
+        freeServiceId: d.defaults.freeServiceId ?? free?.id ?? 'llm:internai-flash',
+        // 旧 billing 不下发 → 空串（无此规则）；绝不让缺字段变成 undefined 流到业务判断里
+        paidDefaultLane: typeof d.defaults.paidDefaultLane === 'string' ? d.defaults.paidDefaultLane : '',
+      }
+      : { defaultLane: 'free', freeServiceId: free?.id ?? 'llm:internai-flash', paidDefaultLane: '' },
   };
 }
 

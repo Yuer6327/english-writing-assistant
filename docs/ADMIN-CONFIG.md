@@ -86,7 +86,7 @@ CREATE TABLE IF NOT EXISTS custom_services (
 
 -- 平台级开关
 CREATE TABLE IF NOT EXISTS platform_settings (
-  key        TEXT PRIMARY KEY,   -- 'default_lane' | 'free_service_id'
+  key        TEXT PRIMARY KEY,   -- 'default_lane' | 'free_service_id' | 'paid_default_lane'
   value      TEXT NOT NULL,
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -106,6 +106,75 @@ CREATE TABLE IF NOT EXISTS catalog_audit (
 INSERT OR IGNORE INTO platform_settings (key, value) VALUES ('default_lane', 'free');
 INSERT OR IGNORE INTO platform_settings (key, value) VALUES ('free_service_id', 'llm:internai-flash');
 ```
+
+### 1.1.1 billing：`migrations/0010_paid_default_lane.sql`（2026-12-05）
+
+新增一个平台设置项（幂等，仅一行 INSERT）：
+
+```sql
+INSERT OR IGNORE INTO platform_settings (key, value) VALUES ('paid_default_lane', 'kimi');
+```
+
+**语义**：余额大于 0 的登录用户，在**没有显式选择模型**时，默认走这条车道（当前 = `kimi`）。
+它**不替代** `default_lane`：余额为 0 / 查不到余额 / 游客 / 已配置 BYOK 的用户仍按原规则
+（`default_lane`，当前 `free`）。值为空串 = 关闭该规则（所有人按 `default_lane`）。
+
+**为什么独立成项而不是直接把 `default_lane` 设成 kimi**：`default_lane` 是全局单值，设成付费车道会让
+余额为 0 的用户与已配 BYOK 的用户也被推去付费车道（前者必然 402，后者违背「自带 Key 不计次」）。
+`paid_default_lane` 只在「有余额」这个条件下生效，两类用户都不受影响。
+
+**读时复核**（billing `catalog-store.ts`）：值必须是某条 `enabled` 且 effective lane 非空的付费车道，
+否则回落空串（不下发）。管理员停用/删除该车道后不会留下悬空值。
+
+**writing 侧生效点**（三处，缺一不可）：
+1. 服务端 `laneFromBody`：**仅当 `model_id` 缺省**时走 `defaultReviewLane()`（登录 + 未配 BYOK +
+   余额>0 + `paid_default_lane` 有效 → 该车道；否则原 `defaultLane()`）。显式传 `model_id` 一律尊重用户选择。
+2. `/api/auth/me` 的 `platform` 增 `paid_default_lane`（经 `/internal/catalog` 的 `defaults` 下发；
+   旧 billing 不下发该字段时回落空串）。
+3. 前端 `essay.js` 的 `defaultLane()`：未记忆选择时按同一规则选中，保证下拉框显示与服务端实际一致。
+
+**余额口径**：服务端用 `billing.wallet()` 实时查（hold 冻结后的可用余额，权威）；前端用
+`/api/billing/me` 的 `balance`（45s 读缓存，展示级）。两边短暂不一致由 billing `hold` 的
+402 兜底——前端对「默认解析出的付费车道」402 时自动改用免费通道重试并提示；
+**用户显式选择的付费车道 402 仍然报错**，绝不静默换道。
+
+**OCR 不受影响**：拍照 OCR（`routes/ocr.ts`）继续用 `defaultLane()`，恒走免费通道，不计费。
+
+### 1.1.2 Kimi 条目与 temperature 约束（2026-12-05）
+
+`llm:kimi-k3.1-pro`（lane `kimi`，provider `internai`，tier `paid`）：
+
+| 项 | 值 | 依据 |
+|---|---|---|
+| 上游模型 | `kimi-k3.1-pro` | InternAI `/v1/models` 实测存在，status active，1M 上下文 |
+| vision / jsonMode | true / true | 元数据含 image（url/base64）；`response_format` json_object 实测 200 |
+| reasoningEffort | `low` | 主调用开思考 low；常规调用由 writing 显式关思考 |
+| maxOutputFactor / min | 2 / 8192 | 同 InternAI 免费档（reasoning 计入 completion） |
+| budgetMs | 600000 | 同 InternAI 免费档 |
+| imageTokenEstimate | 1024 | 与其它车道同口径 |
+| guestAllowed | false | 付费车道不开游客（服务端强校验） |
+| price（微积分/1k） | hit 0.65 / miss 6.5 / out 34 | 官方价 ¥13 / ¥68 / ¥1.30 每百万 × 0.05（¥0.65 / ¥3.40 / ¥0.065 每百万） |
+
+**价格单位换算**：1 元/M = 10 微积分/1k。官方「缓存写入 5min ¥13 / 1h ¥26」billing 没有对应档位，
+缓存写入按未命中价计（settle 的口径是「未命中 = 输入总量 − 命中」）。
+
+**内置服务的 price 允许小数**：`llm:kimi-k3.1-pro` 的 0.65 / 6.5 是小数，而 `isCompletePositivePrice`
+（付费档门槛）历史上要求正整数——管理员在 `/admin` 保存任何 Kimi 字段都会触发该校验。
+2026-12-05 起该校验放宽为「正有限数」，`parsePrice` 同步允许小数（自定义服务同样受益）。
+结算/预扣本来就是按小数算（`Math.ceil` 到微积分），无精度损失。
+
+**temperature 约束（关键）**：上游对 `kimi-k3.1-pro` 只接受 `temperature` ∈ {0, 0.6, 1}，
+其余值一律 400（`` `temperature` only N is allowed for this model ``）。该白名单**与思考开关无关**
+（思考开 / 关 / 不传三种情况下合法集合相同）。writing 侧 v0.2 评分链用了 0.1 / 0.2 / 0.3 / 0.6，
+OCR 用 0.1、精修润色用 0.4——除 0.6 外全部会被拒。
+
+解决：catalog 条目下发 `fixedTemperature: 0.6`（新增可选字段），writing 的 `callAI` /
+`callAIStreaming` 在该字段存在时**用它覆盖请求里的 temperature**（所有调用点统一 0.6）。
+不配该字段的模型行为完全不变（免费通道仍是 0.2 / 0.6 异质两档）。
+
+**已知取舍**：Kimi 上严格档与宽厚档同为 0.6，两发异质性改由提示词（`SCORE_STRICT_NOTE` /
+`SCORE_LENIENT_NOTE`）承担。是否仍能触发仲裁（差异 >2）需要上线后实测——若分差被压到 0-1，
+第三位小人（仲裁）会成摆设，届时再议。
 
 ### 1.2 writing：`migrations/0007_admin_config.sql`
 
@@ -164,7 +233,7 @@ CREATE TABLE IF NOT EXISTS admin_audit (
 ```ts
 export interface EffectiveCatalog {
   services: ServiceDef[];                 // 已合并覆盖/自定义、已按 sortOrder 排序
-  defaults: { defaultLane: string; freeServiceId: string };
+  defaults: { defaultLane: string; freeServiceId: string; paidDefaultLane: string };
 }
 
 /** isolate 缓存 30s；管理写成功后调用 invalidateCatalogCache() */
@@ -181,6 +250,8 @@ export function invalidateCatalogCache(): void;
 4. `free_service_id` 决定车道：`id === freeServiceId` → `lane = 'free'`；
    其余服务的代码/自定义 `lane === 'free'` → **effective lane = null（不下发、不可选）**。
 5. `guest_allowed` 最终值 = 覆盖值 ?? 代码值 ?? `false`（`free` / `longcat` 代码默认为 `true`）。
+6. `paid_default_lane`（2026-12-05）：读时复核——必须指向某条 `enabled`、effective lane 非空、
+   `tier === 'paid'` 的车道，否则回落空串（不下发，writing 侧按「无此规则」处理）。
 
 > 关键：`/internal/catalog` 只下发 effective lane 非 null 的 llm 服务；`free` 车道永远指向
 > `free_service_id` 那条。writing 侧 `laneToService('free')` 因此无需改动（按 lane 命中）。
@@ -212,9 +283,13 @@ export interface ServiceDef {
 ```json
 {
   "services": [ { ...既有 CatalogEntry 字段..., "guestAllowed": true, "sortOrder": 10 } ],
-  "defaults": { "defaultLane": "free", "freeServiceId": "llm:internai-flash" }
+  "defaults": { "defaultLane": "free", "freeServiceId": "llm:internai-flash", "paidDefaultLane": "kimi" }
 }
 ```
+
+`paidDefaultLane`（2026-12-05）= 余额>0 的登录用户在未显式选择模型时的默认车道；空串 = 无此规则。
+旧版 billing 不下发该字段，writing 侧按空串处理（可选字段，不得因此报错）。
+服务条目新增可选 `fixedTemperature: number`（见 §1.1.2）。
 
 writing 侧 `CatalogEntry` 增加 `guestAllowed: boolean`、`sortOrder: number`；`getCatalog()` 返回 services，
 新增 `getCatalogDefaults(env)` 返回 defaults（同一份 5min isolate 缓存）。

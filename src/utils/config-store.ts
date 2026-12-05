@@ -209,6 +209,9 @@ export async function saveQuotaConfig(
 
 export interface PlatformInfo {
   default_lane: string;
+  /** 余额>0 的登录用户未显式选择模型时的默认车道；空串 = 无此规则（2026-12-05，见 ADMIN-CONFIG.md §1.1.1）。
+   *  前端据此默认选中，保证下拉框显示与服务端 `defaultReviewLane()` 实际解析一致。 */
+  paid_default_lane: string;
   free_lane_name: string;
   guest_lanes: string[];
   /** 游客车道下拉的展示项（lane + 显示名 + 提示）；游客不拉 billing 目录也能拿到名字 */
@@ -217,6 +220,7 @@ export interface PlatformInfo {
 
 const PLATFORM_FALLBACK: PlatformInfo = {
   default_lane: 'free',
+  paid_default_lane: '',
   free_lane_name: '免费通道',
   guest_lanes: ['free'],
   guest_lane_options: [{ lane: 'free', display_name: '免费通道', hint: null }],
@@ -276,6 +280,10 @@ async function buildPlatformInfo(env: Env): Promise<PlatformInfo> {
   const configured = defaults.defaultLane || PLATFORM_FALLBACK.default_lane;
   const laneOk = configured === 'free' || configured === 'byok'
     || models.some((m) => m.lane === configured && m.enabled);
+  // 付费默认车道同款校验（前端拿到失效值会选中不存在的选项 → 提交后 400 unknown_lane）
+  const paidConfigured = defaults.paidDefaultLane || '';
+  const paidOk = !!paidConfigured
+    && models.some((m) => m.lane === paidConfigured && m.enabled && m.tier === 'paid');
   const freeName = free?.displayName || PLATFORM_FALLBACK.free_lane_name;
   const guestOptions: PlatformInfo['guest_lane_options'] = [
     { lane: 'free', display_name: freeName, hint: free?.hint ?? null },
@@ -286,6 +294,7 @@ async function buildPlatformInfo(env: Env): Promise<PlatformInfo> {
   }
   return {
     default_lane: laneOk ? configured : PLATFORM_FALLBACK.default_lane,
+    paid_default_lane: paidOk ? paidConfigured : PLATFORM_FALLBACK.paid_default_lane,
     free_lane_name: freeName,
     guest_lanes: [...guest],
     guest_lane_options: guestOptions,

@@ -14,7 +14,8 @@
     "inj:test": "esbuild scripts/injection-test.mjs scripts/review-guard-test.mjs --bundle --format=esm --platform=node --outdir=.wrangler/test --log-level=warning && node .wrangler/test/injection-test.js && node .wrangler/test/review-guard-test.js",
     "seed:test": "esbuild scripts/seed-content-test.mjs --bundle --format=esm --platform=node --outdir=.wrangler/test --log-level=warning && node .wrangler/test/seed-content-test.js",
     "thoughts:test": "esbuild scripts/review-thoughts-test.mjs --bundle --format=esm --platform=node --outdir=.wrangler/test --log-level=warning && node --no-warnings .wrangler/test/review-thoughts-test.js",
-    "check": "npm run typecheck && npm run csp:check && npm run inj:test && npm run seed:test && npm run thoughts:test",
+    "lane:test": "node scripts/paid-default-lane-test.mjs",
+    "check": "npm run typecheck && npm run csp:check && npm run inj:test && npm run seed:test && npm run thoughts:test && npm run lane:test",
     "secret:key": "wrangler secret put ENCRYPTION_KEY"
   },
   "dependencies": {

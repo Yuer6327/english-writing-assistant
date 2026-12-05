@@ -66,11 +66,11 @@ export type Lane = string;
  *  billing 侧配置，本仓不再硬编码）。 */
 interface CatalogSnapshot {
   services: CatalogEntry[];
-  defaults: { defaultLane: string; freeServiceId: string };
+  defaults: { defaultLane: string; freeServiceId: string; paidDefaultLane: string };
 }
 
 /** 目录/平台默认值不可用时的兜底（与 billing 迁移的初始值一致） */
-const FALLBACK_DEFAULTS = { defaultLane: 'free', freeServiceId: 'llm:internai-flash' } as const;
+const FALLBACK_DEFAULTS = { defaultLane: 'free', freeServiceId: 'llm:internai-flash', paidDefaultLane: '' } as const;
 
 let catalogCache: { at: number; data: CatalogSnapshot } | null = null;
 /** 失败负缓存：只记「刚刚失败过」，绝不缓存数据本身（旧教训：缓存坏形状会让
@@ -98,7 +98,14 @@ async function fetchCatalogSnapshot(env: Env): Promise<CatalogSnapshot> {
     throw new billing.BillingError('模型目录响应异常', 503, 'catalog_invalid');
   }
   const services = raw.services;
-  const d = raw.defaults as { defaultLane?: unknown; freeServiceId?: unknown } | null | undefined;
+  const d = raw.defaults as { defaultLane?: unknown; freeServiceId?: unknown; paidDefaultLane?: unknown } | null | undefined;
+  // paidDefaultLane 读时复核（billing 侧也复核过一遍，这里是纵深防御）：
+  // 必须仍是目录里「启用 + 付费档」的车道，否则按无此规则处理——绝不把用户推向
+  // 一个不存在/已停用/其实免费的 lane（会 400 unknown_lane 或静默走免费）。
+  const paidRaw = typeof d?.paidDefaultLane === 'string' ? d.paidDefaultLane.trim() : '';
+  const paidDefaultLane = paidRaw && services.some((x) => x.lane === paidRaw && x.enabled && x.tier === 'paid')
+    ? paidRaw
+    : FALLBACK_DEFAULTS.paidDefaultLane;
   return {
     services,
     defaults: {
@@ -106,6 +113,7 @@ async function fetchCatalogSnapshot(env: Env): Promise<CatalogSnapshot> {
       freeServiceId: typeof d?.freeServiceId === 'string' && d.freeServiceId
         ? d.freeServiceId
         : services.find((x) => x.lane === 'free')?.id ?? FALLBACK_DEFAULTS.freeServiceId,
+      paidDefaultLane,
     },
   };
 }
@@ -145,9 +153,11 @@ export async function getCatalog(env: Env): Promise<CatalogEntry[]> {
   return (await getCatalogSnapshot(env)).services;
 }
 
-/** 平台默认值（默认车道 / 免费服务 id）。**永不抛错**：目录不可用时回落
- *  `{ defaultLane: 'free', freeServiceId: 'llm:internai-flash' }`（免费链路必须可用）。 */
-export async function getCatalogDefaults(env: Env): Promise<{ defaultLane: string; freeServiceId: string }> {
+/** 平台默认值（默认车道 / 免费服务 id / 付费默认车道）。**永不抛错**：目录不可用时回落
+ *  `{ defaultLane: 'free', freeServiceId: 'llm:internai-flash', paidDefaultLane: '' }`（免费链路必须可用）。 */
+export async function getCatalogDefaults(
+  env: Env,
+): Promise<{ defaultLane: string; freeServiceId: string; paidDefaultLane: string }> {
   try {
     return { ...(await getCatalogSnapshot(env)).defaults };
   } catch (err) {
@@ -253,6 +263,49 @@ export async function defaultLane(env: Env, userId: string): Promise<Lane> {
   }
 }
 
+/**
+ * 批改/精修/润色的默认车道（`model_id` **缺省**时用；显式传一律尊重用户选择）。
+ * 2026-12-05：余额>0 的登录用户默认走 `paid_default_lane`（当前 kimi），其余情况
+ * 完全沿用 `defaultLane()`：
+ *   · 游客 → free（无钱包，付费车道必然 402）
+ *   · 余额 = 0 / 钱包查不到 → free（查不到按 0 处理：宁可走免费，绝不把用户推向必然 402 的车道）
+ *   · 已配置 BYOK → byok（自带 Key 不计次，不能把这类用户静默切去扣钱）
+ *   · 平台没配 paid_default_lane / 车道已停用 → free
+ * `defaultLane()` 本身**未改动**——拍照 OCR 仍调它，恒走免费通道（不计费）。
+ *
+ * 余额口径：`billing.wallet()` 是 hold 冻结后的可用余额（实时，权威）。每次批改请求都查，
+ * 不做用户级缓存——批改是异步的，冻结后余额可能降到 0，下次就该回落免费。
+ * 余额恰好只剩几微积分的用户会默认付费车道并在 hold 处 402（前端自动回落免费通道重试）。
+ */
+export async function defaultReviewLane(env: Env, userId: string): Promise<Lane> {
+  const base = await defaultLane(env, userId);
+  // BYOK 优先：自带 Key 的用户不参与付费默认（否则等于让他们白付钱）
+  if (base === 'byok' || userId.startsWith('guest:')) return base;
+  let paid: string;
+  try {
+    paid = (await getCatalogDefaults(env)).paidDefaultLane;
+  } catch {
+    return base;   // 目录不可用：getCatalogDefaults 内部已兜底，这里再防一层
+  }
+  if (!paid) return base;
+  try {
+    const balance = (await billing.wallet(env, userId)).balance;
+    // 非有限 / ≤0 一律按「无余额」处理（含钱包查询异常以外的坏形状）
+    if (typeof balance !== 'number' || !Number.isFinite(balance) || balance <= 0) return base;
+  } catch (err) {
+    // 钱包查不到（billing 抖动 / 用户无钱包行）→ 按无余额处理，走免费通道
+    console.error('[api-config] 余额查询失败，付费默认车道回落:', err instanceof Error ? err.message : err);
+    return base;
+  }
+  // 车道仍须存在且启用（getCatalogDefaults 已复核，这里是纵深防御：目录缓存与钱包查询之间可能已停用）
+  try {
+    const entries = await getCatalog(env);
+    return entries.some((e) => e.lane === paid && e.enabled && e.tier === 'paid') ? paid : base;
+  } catch {
+    return base;
+  }
+}
+
 /** 车道 → 服务 id：硬编码车道直查；目录车道查 catalog（enabled 校验，归一为短名）。
  *  目录拉取失败时目录车道上抛（由调用方 aiConfigFail 兜底）；
  *  未知车道抛 400 unknown_lane，停用车道抛 409 model_disabled。 */
@@ -322,12 +375,14 @@ export async function resolveLane(
 }
 
 /** 请求体里的 model_id → 车道（目录车道归一为短名）。
- *  缺省/未知 → 用户默认车道（恒为 byok/free，绝不静默换成付费档）；
+ *  缺省/未知 → `defaultReviewLane`（2026-12-05：余额>0 的登录用户默认付费默认车道，
+ *  其余恒为 byok/free；**绝不静默换成用户没选的付费档**——只有平台显式配了
+ *  paid_default_lane 且用户确有余额时才是付费车道）；
  *  显式选择的目录车道：目录拉取失败 → 503 显式报错（2026-11-06 审计：静默降级免费档
  *  会违背用户车道选择并白扣每日免费次数）；车道已停用 → 409（早报错优于 hold 时再炸）。 */
 export async function laneFromBody(env: Env, userId: string, modelId: unknown): Promise<Lane> {
   const v = typeof modelId === 'string' ? modelId : null;
-  if (!v) return defaultLane(env, userId);
+  if (!v) return defaultReviewLane(env, userId);
   if (Object.hasOwn(HARDCODED_LANES, v)) return v;
   let entries: CatalogEntry[];
   try {
@@ -336,7 +391,7 @@ export async function laneFromBody(env: Env, userId: string, modelId: unknown): 
     throw new billing.BillingError('模型通道暂不可用，请稍后重试或改用免费通道', 503, 'catalog_unavailable');
   }
   const entry = entries.find((e) => e.lane === v || e.id === v);
-  if (!entry) return defaultLane(env, userId);
+  if (!entry) return defaultReviewLane(env, userId);
   if (!entry.enabled) {
     throw new billing.BillingError('该模型暂不可用', 409, 'model_disabled');
   }
@@ -358,10 +413,12 @@ export async function getVisionConfig(env: Env, userId: string, lane?: Lane): Pr
   return cfg;
 }
 
-/** 目录条目 → ai.ts 调用参数（response_format 支持性 / 仅流式 / 思考 / 免重试）。
+/** 目录条目 → ai.ts 调用参数（response_format 支持性 / 仅流式 / 思考 / 免重试 / 固定温度）。
  *  硬编码车道（null）不传：ai.ts 按模型名正则 + 运行时记忆推断（既有行为）。
  *  配置了 thinkingBudget / reasoningEffort 的模型：默认调用显式关思考——辅助小调用
- *  （语义检测 / 盲评 / 采样，15~40s 死线）烧不起思考；深度调用用 aiDeepOpts。 */
+ *  （语义检测 / 盲评 / 采样，15~40s 死线）烧不起思考；深度调用用 aiDeepOpts。
+ *  fixedTemperature：上游只接受特定几档时由目录下发（kimi-k3.1-pro 只接受 {0,0.6,1}），
+ *  ai.ts 用它覆盖请求里的 temperature——所有调用点统一，不配的模型行为不变。 */
 export function aiCallOpts(entry: CatalogEntry | null | undefined): AICallOpts | undefined {
   if (!entry) return undefined;
   return {
@@ -369,6 +426,8 @@ export function aiCallOpts(entry: CatalogEntry | null | undefined): AICallOpts |
     streamOnly: entry.streamOnly,
     noRetry: entry.noRetry,
     ...(entry.thinkingBudget || entry.reasoningEffort ? { thinking: 'off' as const } : {}),
+    ...(typeof entry.fixedTemperature === 'number' && Number.isFinite(entry.fixedTemperature)
+      ? { fixedTemperature: entry.fixedTemperature } : {}),
   };
 }
 
