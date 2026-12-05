@@ -350,6 +350,15 @@ async function laneToService(env: Env, lane: Lane): Promise<{ serviceId: string;
     throw err;
   }
   const entry = entries.find((e) => e.lane === lane || e.id === lane);
+  // 免费车道在目录里找不到时不能抛 unknown_lane：免费链路是游客与余额 0 用户的唯一通路，
+  // 因配置错误（free_service_id 指向被 hidden 过滤的服务、或免费服务被停用）全瘫代价过高。
+  // 回落平台默认免费服务 id（billing 侧读时复核已保证它是合法的非 hidden 免费服务）；
+  // 该服务真被停用时由 /internal/config 的 409 报出，不会静默调通一个坏服务。
+  if (!entry && lane === 'free') {
+    const { freeServiceId } = await getCatalogDefaults(env);
+    console.error('[api-config] 目录里没有 lane=free 的服务，免费车道回落平台默认:', freeServiceId);
+    return { serviceId: freeServiceId, entry: null };
+  }
   if (!entry) throw new billing.BillingError(`未知模型通道：${lane}`, 400, 'unknown_lane');
   if (!entry.enabled) {
     // 启停统一由 billing catalog 的 effective enabled 决定（日切/停用等日期逻辑只在 billing 侧）

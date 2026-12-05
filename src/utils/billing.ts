@@ -234,6 +234,11 @@ export interface AdminServiceView {
   provider: string;
   tier: 'free' | 'free-quota' | 'paid';
   enabled: boolean;
+  /** 内部服务（不下发给客户端的车道，如 decision:jev）：管理页据此禁用「设为免费 / 设为默认」。
+   *  2026-12-05 补：此前管理视图不下发该字段，而 jev 满足 freeEligible 全部条件（enabled +
+   *  非付费 + 无价 + 有 Key），管理员可点「设为免费」——实测会把免费链路打成 unknown_lane
+   *  （游客与余额 0 用户全部无法批改）。服务端写时/读时均已强拒，前端禁用只是体验。 */
+  hidden?: boolean;
   builtin: boolean;
   custom: boolean;
   heavy: boolean;

@@ -310,9 +310,48 @@ console.log('\n=== G. 内部服务 jev 解析 ===');
   check('目录不可用时 jev 仍能解析（不依赖目录）', cfgDown.key === 'jev-key');
 }
 
-// ── H. 目录整体不可用（必须放最后：目录失败有 30s 模块级负缓存，invalidateCatalogCache
-//     只清快照不清负缓存，会让后续所有查目录的用例 503）──
-console.log('\n=== H. 目录不可用 ===');
+// ── H. 免费车道兜底（2026-12-05：目录正常但没有 lane=free 的服务）──
+// 回归：free_service_id 被误设成 hidden 服务（如 decision:jev）时，/internal/catalog 过滤
+// hidden → 目录里没有任何 lane='free' 的服务 → 旧行为抛 unknown_lane → 游客与余额 0 用户
+// 全部无法批改（本地实测 status=failed「未知模型通道：free」）。现在回落平台默认免费服务。
+// ⚠️ 必须放在「目录不可用」之前：后者触发 30s 负缓存，会让本段全部 503。
+console.log('\n=== H. 免费车道兜底 ===');
+{
+  ac.invalidateCatalogCache();
+  const noFreeEnv = {
+    WRITING_INTERNAL_TOKEN: 't',
+    BILLING: {
+      fetch: async (url) => {
+        const u = String(url);
+        if (u.includes('/internal/catalog')) {
+          // 目录里故意没有 lane='free' 的服务（free_service_id 指向了被 hidden 过滤的服务）
+          return new Response(JSON.stringify({
+            services: [{ ...KIMI_ENTRY }],
+            defaults: { defaultLane: 'free', freeServiceId: 'llm:internai-flash', paidDefaultLane: 'kimi' },
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        if (u.includes('/internal/wallet/')) return new Response(JSON.stringify({ balance: 0 }), { status: 200, headers: { 'content-type': 'application/json' } });
+        if (u.includes('/internal/byok/')) return new Response(JSON.stringify({ configured: false }), { status: 200, headers: { 'content-type': 'application/json' } });
+        if (u.includes('/internal/config/')) {
+          return new Response(JSON.stringify({ provider: 'internai', key: 'k', baseUrl: 'https://x/v1', model: 'm', vision: null, protocol: 'openai' }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        throw new Error(`unexpected ${u}`);
+      },
+    },
+  };
+  const cfg = await ac.resolveLane(noFreeEnv, U, 'free');
+  check('目录无 lane=free 时免费车道回落平台默认（不抛 unknown_lane）', cfg.serviceId === 'llm:internai-flash', `实际 ${cfg.serviceId}`);
+  check('游客在此情况下仍解析到免费服务（免费链路不瘫）', (await ac.defaultLane(noFreeEnv, 'guest:x')) === 'free');
+  // 非免费车道仍照常抛（不能把这条兜底扩到所有车道）
+  ac.invalidateCatalogCache();
+  let err = null;
+  try { await ac.resolveLane(noFreeEnv, U, 'no-such-lane'); } catch (e) { err = e; }
+  check('非免费车道在目录里找不到仍抛 400 unknown_lane（兜底不扩散）', err?.status === 400 && err?.code === 'unknown_lane', err ? `${err.status} ${err.code}` : '未抛');
+}
+
+// ── I. 目录整体不可用（必须放最后：目录失败有 30s 模块级负缓存，invalidateCatalogCache
+//     只清快照不清负缓存，会让前面所有查目录的用例 503）──
+console.log('\n=== I. 目录不可用 ===');
 e = freshEnv({ balance: 100_000, catalogThrows: true });
 check('目录不可用 → free（getCatalogDefaults 回落，无付费默认）', await ac.defaultReviewLane(e, U) === 'free');
 check('defaultLane 目录不可用 → free（免费链路必须可用）', await ac.defaultLane(e, U) === 'free');

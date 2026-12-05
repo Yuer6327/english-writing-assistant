@@ -371,15 +371,20 @@ function serviceRowHtml(s, index, total, defaults) {
   const isFree = defaults.freeServiceId === s.id;
   const isDefaultLane = defaults.defaultLane === s.lane;
   // 免费模型必须能真的调通：启用 + 非付费档 + 无价 + 有 Key（无 Key 的自定义服务设成免费 = 全线 503）
-  const freeEligible = !!s.enabled && s.tier !== 'paid' && !s.price && !!s.hasKey;
+  // 内部服务（hidden，如 decision:jev）不可选：/internal/catalog 过滤 hidden，设成免费会让目录里
+  // 没有 lane='free' 的服务 → writing 侧 unknown_lane → 游客与余额 0 用户全部无法批改
+  // （2026-12-05 实测）。服务端写时/读时均强拒，这里禁用只是体验。
+  const freeEligible = !!s.enabled && s.tier !== 'paid' && !s.price && !!s.hasKey && !s.hidden;
   const freeTitle = isFree
     ? '当前已是免费模型'
-    : (!s.enabled ? '仅启用中的服务可设为免费模型'
-      : (!s.hasKey ? '该服务尚未配置 API Key，设为免费会让批改全线 503'
-        : (!freeEligible ? '仅免费档且无价的服务可设为免费模型' : '')));
+    : (s.hidden ? '内部服务不可作为免费模型'
+      : (!s.enabled ? '仅启用中的服务可设为免费模型'
+        : (!s.hasKey ? '该服务尚未配置 API Key，设为免费会让批改全线 503'
+          : (!freeEligible ? '仅免费档且无价的服务可设为免费模型' : ''))));
   const defaultTitle = isDefaultLane
     ? '已是默认车道'
-    : (!s.enabled ? '仅启用中的车道可设为默认' : (!s.lane ? '该服务当前没有对外车道，不能设为默认' : ''));
+    : (s.hidden ? '内部服务不可作为默认车道'
+      : (!s.enabled ? '仅启用中的车道可设为默认' : (!s.lane ? '该服务当前没有对外车道，不能设为默认' : '')));
 
   const main = `
     <tr data-id="${id}">
@@ -403,7 +408,7 @@ function serviceRowHtml(s, index, total, defaults) {
       <td style="padding:6px 8px;border-bottom:1px solid var(--border)">
         <div style="display:flex;gap:4px;flex-wrap:wrap">
           <button type="button" class="btn btn-sm btn-primary" data-action="save">保存</button>
-          <button type="button" class="btn btn-sm" data-action="default" ${isDefaultLane || !s.enabled || !s.lane ? 'disabled' : ''}${defaultTitle ? ` title="${defaultTitle}"` : ''}>设为默认</button>
+          <button type="button" class="btn btn-sm" data-action="default" ${isDefaultLane || !s.enabled || !s.lane || s.hidden ? 'disabled' : ''}${defaultTitle ? ` title="${defaultTitle}"` : ''}>设为默认</button>
           <button type="button" class="btn btn-sm" data-action="free" ${isFree || !freeEligible ? 'disabled' : ''}${freeTitle ? ` title="${freeTitle}"` : ''}>设为免费</button>
           <button type="button" class="btn btn-sm" data-action="up" aria-label="上移 ${name}" ${index === 0 ? 'disabled' : ''}>↑</button>
           <button type="button" class="btn btn-sm" data-action="down" aria-label="下移 ${name}" ${index === total - 1 ? 'disabled' : ''}>↓</button>
