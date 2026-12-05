@@ -912,6 +912,12 @@ async function runReview(e) {
   // 计时宿主：卡片在 → 计时与「可离开」提示显示在卡片里；卡片没挂上才退回显示在按钮上
   const timeHost = rvTimeHost() || btn;
   busyButton(btn, '批改中', timeHost === btn ? '可离开，结果会自动保存' : '');
+  // 计时锚点 = 用户点击「批改」时刻（2026-12-05）：服务端 started_at（Worker 进入 handler）
+  // 与点击只差一次 RTT（<1s，落在 correct() 校正死区）。原来等 202 回来才起表，
+  // 门禁/预扣/建任务行/建工作流这段耗时本地看不到，首轮轮询 elapsed_ms 校正会让数字
+  // 明显前跳（线上实测 ~10s）。计时异常绝不阻断批改。
+  let counter = null;
+  try { counter = startElapsedCounter(timeHost, '可离开，结果会自动保存'); } catch { counter = null; }
   try {
     localStorage.setItem(markerKey, JSON.stringify({ started_at: Date.now(), previous_review_id: latestReview(d)?.id ?? null, essayId }));
     // P2（2026-11-28）：批改跑在 Cloudflare Workflow 里——提交即 202，前端轮询任务状态。
@@ -937,10 +943,17 @@ async function runReview(e) {
         const waited = res.active_started_at ? Math.round((Date.now() - res.active_started_at) / 1000) : 0;
         toast(`已有批改任务进行中（已 ${waited}s），完成后自动展示`, 'info');
         // 429 订阅的在飞任务可能属于其它 lane，这里按当前提交的 lane 取节奏档（近似）
-        const counter = startElapsedCounter(rvTimeHost() || btn, '等待此前的批改完成');
+        // 本次点击的计时停掉，换挂到在飞任务上并以服务端 active_started_at 回填已等待时长
+        //（该任务比本次点击早，已历时间只能由服务端锚定；correct 新句柄仍只进不退）
+        try { counter?.stop(); } catch { /* 忽略 */ }
+        let subCounter = null;
+        try {
+          subCounter = startElapsedCounter(rvTimeHost() || btn, '等待此前的批改完成');
+          if (res.active_started_at) subCounter.correct(Math.max(0, Date.now() - res.active_started_at));
+        } catch { subCounter = null; }
         let r2;
-        try { r2 = await pollReviewJob(res.active_job_id, gen, counter, lane); }
-        finally { counter.stop(); }
+        try { r2 = await pollReviewJob(res.active_job_id, gen, subCounter, lane); }
+        finally { try { subCounter?.stop(); } catch { /* 忽略 */ } }
         if (gen !== generation) return;
         // 该 job 可能属于另一稿/另一篇：按 job 自己的归属落地（审计 R1-B 🟡-3）
         await finishReview(r2.body, gen, r2.draftId ?? d.id, r2.essayId ?? essayId, lane, { doneToast: '此前发起的批改已完成' });
@@ -959,10 +972,11 @@ async function runReview(e) {
     localStorage.setItem(markerKey, JSON.stringify({
       started_at: Date.now(), previous_review_id: latestReview(d)?.id ?? null, essayId, job_id: submit.body.job_id,
     }));
-    const counter = startElapsedCounter(rvTimeHost() || btn, '可离开，结果会自动保存');
+    // 计时器已在点击时刻起表，这里直接沿用：402 自动回落时本地起点（点击）早于服务端
+    // started_at（第二次提交），elapsed_ms 会略小于本地——correct() 只进不退，数字不回拨
     let r;
     try { r = await pollReviewJob(submit.body.job_id, gen, counter, lane); }
-    finally { counter.stop(); }
+    finally { try { counter?.stop(); } catch { /* 忽略 */ } }
     if (gen !== generation) return;
     await finishReview(r.body, gen, d.id, essayId, lane, {});
   } catch (err) {
@@ -973,6 +987,9 @@ async function runReview(e) {
     idleButton(btn);
     setPanelControlsLocked(btn, false);
   } finally {
+    // 计时无论走到哪条路（成功/失败/提前返回）都要停表：本函数内两处提前 return
+    //（gen 变化）与路径外的异常都从这里兜底
+    try { counter?.stop(); } catch { /* 忽略 */ }
     localStorage.removeItem(markerKey);
     pendingOps.delete(key);
     // 用户切 Tab 触发过重新渲染时，恢复新按钮；旧按钮已由 catch/reload 处理
@@ -1509,9 +1526,10 @@ document.addEventListener('visibilitychange', () => {
 });
 
 /** 按钮上的批改计时器：本地 1s ticker 驱动，与轮询解耦（2026-11-29）。
- *  数字滚轮式更新（odometer）；每轮轮询用服务端 elapsed_ms 校正——偏差 ≥1s 时平移本地
- *  基线，数字滚动跟随而非瞬间替换。prefers-reduced-motion 时退化为直接替换。
- *  stop 后引用仍可安全调用（no-op）。 */
+ *  数字滚轮式更新（odometer）；每轮轮询用服务端 elapsed_ms 校正——偏差 ≥1s 且**服务端快于
+ *  本地**时平移本地基线（只进不退：402 自动回落等场景服务端起点晚于本地起点，elapsed_ms
+ *  会小于本地，回拨会让数字往回走），数字滚动跟随而非瞬间替换。prefers-reduced-motion
+ *  时退化为直接替换。stop 后引用仍可安全调用（no-op）。 */
 function startElapsedCounter(btn, suffix) {
   const root = btn.querySelector('.busy-time');
   if (!root) return { correct() {}, stop() {} };
@@ -1559,7 +1577,13 @@ function startElapsedCounter(btn, suffix) {
     correct(serverMs) {
       if (stopped) return;
       if (typeof serverMs !== 'number' || !(serverMs >= 0)) return;   // 字段缺失/坏值：不碰基线
-      if (Math.abs(Math.floor(serverMs / 1000) - Math.floor((Date.now() - base) / 1000)) < 1) return;
+      const serverSec = Math.floor(serverMs / 1000);
+      const localSec = Math.floor((Date.now() - base) / 1000);
+      // 1s 内不校正（点击→服务端 started_at 的 RTT 差落在这里）；只进不退：服务端起点
+      // 晚于本地起点时（402 自动回落后第二次提交）elapsed_ms 会小于本地，回拨会让
+      // 计时「往回走」，比慢几秒更出戏——宁可慢，不倒退
+      if (Math.abs(serverSec - localSec) < 1) return;
+      if (serverSec < localSec) return;
       base = Date.now() - serverMs;
       const sec = Math.max(0, Math.floor((Date.now() - base) / 1000));
       if (sec !== shown) render(sec);

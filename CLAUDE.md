@@ -211,7 +211,7 @@
 
 ### 版本参数卫生
 
-静态文件内容变了 → **装载它的 URL/ import 说明符的 `?v=` 必须同步 bump**（否则回访浏览器的旧副本 import 旧 api.js URL → 同一模块双实例化 → sessionCache 分裂/游客 wg cookie 双发）。当前台账（2026-12-05）：api.js/index/settings/admin/auth/swup/export/pdf-report/word-report = `20261128b`；essay.js = `20261205a`；style.css / mobile.css / mobile.js / notice.js = `20261205b`（公告栏；iOS 安装入口改底部小胶囊、去遮罩）；silk.js 保持 `20261121a`，theme.js 保持 `20261027c`。改 api.js 时必须全量 grep 它的 import 说明符（9 处）。**注意：同一天内再次改动已 bump 过的文件要继续 bump（`20261205a` → `20261205b`），不能沿用旧标签**——沿用等于没 bump。
+静态文件内容变了 → **装载它的 URL/ import 说明符的 `?v=` 必须同步 bump**（否则回访浏览器的旧副本 import 旧 api.js URL → 同一模块双实例化 → sessionCache 分裂/游客 wg cookie 双发）。当前台账（2026-12-05）：api.js/index/settings/admin/auth/swup/export/pdf-report/word-report = `20261128b`；essay.js = `20261205d`（评分员卡片/批改计时）；style.css / mobile.css / mobile.js / notice.js = `20261205b`（公告栏；iOS 安装入口改底部小胶囊、去遮罩）；silk.js 保持 `20261121a`，theme.js 保持 `20261027c`。改 api.js 时必须全量 grep 它的 import 说明符（9 处）。**注意：同一天内再次改动已 bump 过的文件要继续 bump（`20261205a` → `20261205b`），不能沿用旧标签**——沿用等于没 bump。
 
 ### 公告栏（notice.js，2026-12-05）
 
