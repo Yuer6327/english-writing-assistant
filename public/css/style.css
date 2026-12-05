@@ -932,33 +932,54 @@ input[type="file"]::file-selector-button:hover {
 }
 
 /* ============================================================
-   批改进行中：两位评分员小人（v0.2 P2）
-   —— 挂 #wb-review-stage（批改中填充，完成后清空）。
+   批改进行中：两位评分员小人 + 思考流（v0.2 P2/P3；2026-12-05 定稿）
+   —— 正文下方的**流内卡片**（#wb-review 最前），不盖正文：
+      点「批改」平滑展开并自动平滑滚到批改区，结束平滑收起。
+   展开 / 收起：外层 .rv-stage-wrap 的高度由 JS（Web Animations）从 0 过渡到内容
+      自然高度，结束后放开为 auto——之后气泡变高自然跟随。
+      不用 grid 行高 0fr↔1fr：实测行高对 fr 的响应带死区（前半程几乎不动、
+      后半程猛长），不跟缓动曲线走，观感是「顿一下再弹出」。
+   卡片底部一行：所选模型名 · 阶段文案 · 批改计时
+      （计时与「可离开」提示原在批改按钮上，滚到批改区后按钮已出视口 → 搬到这里）。
    小人用内联 SVG（不用 Unicode ♟：部分平台会渲染成彩色 emoji 而非线条棋子）。
-   只动 transform / opacity（合成器友好，与 mobile.css:14-17 规格一致）。
+   小人动效只动 transform / opacity；卡片进出的高度过渡是流内元素，必然逐帧
+   relayout（约 340ms，子树很小）。
    ============================================================ */
+/* 进出的高度动画与两条缓动曲线在 essay.js（rvStageOpen / rvStageHide）。
+   这里只管静态盒子 + 淡入淡出：淡出取基类、淡入取 .is-open。 */
+.rv-stage-wrap {
+  overflow: hidden;                        /* 高度动画期间裁掉溢出内容；BFC 包住卡片的下外边距 */
+}
 .rv-stage {
-  margin-top: 12px;
+  overflow: hidden;
+  /* 卡片下方的留白：卡片是页面最末的内容，不留白的话页面滚不到底，没法把它滚到
+     视口居中（会被钉在视口底边）。它是外层自然高度的一部分，收起时随之收走。 */
+  margin: 0 0 max(14px, 28vh);
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   background: var(--bg-soft);
-  padding: 14px 16px;
-  animation: contentReveal .22s cubic-bezier(.2,.8,.2,1) both;
+  padding: 12px 16px 10px;
+  opacity: 0;
+  transition: opacity .18s ease-in;
 }
+.rv-stage-wrap.is-open .rv-stage { opacity: 1; transition: opacity .26s ease-out; }
 .rv-stage-row {
   display: flex; align-items: flex-end; justify-content: center;
   gap: 22px; min-height: 76px;
 }
 .rv-pawn {
   display: flex; flex-direction: column; align-items: center; gap: 6px;
-  /* 气泡需要比小兵宽才读得下去：148px 下限让短句一行放得下；窄屏用 42vw 兜底 */
-  width: 148px; max-width: 42vw;
-  transition: opacity .2s ease, transform .2s ease;
+  /* 两位评分员平分卡片宽度（各至多 320px，气泡才读得下去）；主审出场时三枚等分收缩 */
+  flex: 1 1 0; min-width: 0; max-width: 320px;
+  transition: transform .2s ease;
 }
+.rv-pawn svg, .rv-pawn-name { transition: opacity .2s ease; }
 .rv-pawn svg { width: 34px; height: 44px; display: block; }
 .rv-pawn .rv-pawn-body { fill: var(--text-soft); transition: fill .2s ease; }
 .rv-pawn.is-active .rv-pawn-body { fill: var(--primary); }
-.rv-pawn.is-idle { opacity: .45; }
+/* 待命态只压暗棋子与名字——气泡不跟着变淡（旁白 / 真实要点要读得清；
+   2026-12-05：原来整枚 .rv-pawn 一起压到 45%，气泡有字后文字几乎看不见） */
+.rv-pawn.is-idle svg, .rv-pawn.is-idle .rv-pawn-name { opacity: .45; }
 .rv-pawn-name { font-size: 11px; color: var(--text-light); letter-spacing: .3px; }
 /* 思考中：轻微上下浮动（transform only） */
 .rv-pawn.is-thinking svg { animation: rvPawnThink 1.6s ease-in-out infinite; }
@@ -981,10 +1002,10 @@ input[type="file"]::file-selector-button:hover {
   from { opacity: 0; transform: translateX(18px); }
   to { opacity: 1; transform: none; }
 }
-/* 思考气泡（打字机评价要点） */
+/* 思考气泡：外框带小尾巴；文字在内层 .rv-bubble-text 里滚动
+   （外框不能 overflow:hidden，否则 ::after 的尾巴会被裁掉） */
 .rv-bubble {
-  position: relative;
-  min-height: 34px; max-width: 100%;
+  position: relative; width: 100%;
   border: 1px solid var(--border);
   border-radius: var(--radius);
   background: var(--bg);
@@ -993,7 +1014,8 @@ input[type="file"]::file-selector-button:hover {
   color: var(--text-soft);
   font-family: var(--font-review);
 }
-.rv-bubble:empty { display: none; }
+/* 只在「有字」时才显示：空气泡整个不渲染（不出空框、不空转） */
+.rv-bubble.is-empty { display: none; }
 .rv-bubble::after {
   content: ''; position: absolute; bottom: -5px; left: 50%;
   width: 8px; height: 8px; margin-left: -4px;
@@ -1001,17 +1023,43 @@ input[type="file"]::file-selector-button:hover {
   border-right: 1px solid var(--border); border-bottom: 1px solid var(--border);
   transform: rotate(45deg);
 }
+/* 内层限高约 5 行，超出可滚动回看（打字机默认吸底跟随最新一行；用户往上滚了就不再抢） */
+.rv-bubble-text {
+  max-height: 7.75em;
+  overflow-y: auto; overflow-x: hidden;
+  overscroll-behavior: contain;            /* 滚到头不连带滚动页面 */
+  scrollbar-width: thin;
+  overflow-wrap: anywhere;
+}
+.rv-bubble-text::-webkit-scrollbar { width: 4px; }
+.rv-bubble-text::-webkit-scrollbar-thumb { background: var(--border); border-radius: 2px; }
+/* 上方还有内容被滚出视野：顶部渐隐，提示可以回看 */
+.rv-bubble-text.has-above {
+  -webkit-mask-image: linear-gradient(to bottom, transparent, #000 14px);
+  mask-image: linear-gradient(to bottom, transparent, #000 14px);
+}
+/* 阶段旁白（过程描述）用次要文字色；真实评价要点用常规色 */
+.rv-bubble.is-script .rv-bubble-text { color: var(--text-light); }
 .rv-caret {
   display: inline-block; width: 1px; height: 1em;
   background: var(--text-light); vertical-align: -2px; margin-left: 1px;
   animation: rvCaret 1s steps(2) infinite;
 }
 @keyframes rvCaret { 0%, 49% { opacity: 1; } 50%, 100% { opacity: 0; } }
-/* 阶段文字 */
-.rv-stage-label {
-  margin-top: 12px; text-align: center;
-  font-size: 12px; color: var(--text-light); letter-spacing: .3px;
+/* 卡片底部一行：模型名 · 阶段文案 · 计时（跨阶段重绘存活——计时器的 DOM 挂在这里） */
+.rv-stage-foot {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;
+  gap: 6px 14px;
+  margin-top: 10px; padding-top: 9px;
+  border-top: 1px solid var(--border-soft);
+  font-size: 12px; color: var(--text-light);
 }
+.rv-stage-model { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rv-stage-label { flex: 0 0 auto; text-align: center; letter-spacing: .3px; }
+/* 每次切阶段换一个新元素并重播淡入（重设 class 不会重播 animation） */
+.rv-stage-label.is-flip { animation: rvLabelIn .3s cubic-bezier(.2,.8,.2,1); }
+@keyframes rvLabelIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+.rv-stage-time { flex: 1 1 0; min-width: 0; text-align: right; white-space: nowrap; }
 .rv-stage-dots { display: inline-flex; gap: 4px; margin-left: 8px; vertical-align: 1px; }
 .rv-stage-dots i {
   width: 5px; height: 5px; border-radius: 50%;
@@ -1020,7 +1068,8 @@ input[type="file"]::file-selector-button:hover {
 .rv-stage-dots i.on { background: var(--primary); }
 
 @media (prefers-reduced-motion: reduce) {
-  .rv-stage, .rv-pawn.is-referee { animation: none !important; }
+  .rv-stage-wrap, .rv-stage { transition: none !important; }
+  .rv-stage, .rv-stage-label, .rv-pawn.is-referee { animation: none !important; }
   .rv-pawn.is-thinking svg, .rv-pawn.is-scoring svg, .rv-caret { animation: none !important; }
-  .rv-pawn { transition: none !important; }
+  .rv-pawn, .rv-pawn svg, .rv-pawn-name { transition: none !important; }
 }

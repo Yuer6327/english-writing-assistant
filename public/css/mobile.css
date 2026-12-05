@@ -282,16 +282,22 @@ html.kb-open .modal-overlay .modal { transform: translateY(calc(var(--kb-offset,
   input, textarea, select { font-size: 16px !important; }
 }
 
-/* ── 批改进行中：两位评分员小人（v0.2 P2）手机端适配 ──
-   窄屏三位小人（含主审）并排会挤爆：收窄间距与气泡字号，气泡允许换行。
-   本面板是普通文档流内容（非 fixed），不涉及含块劫持问题。 */
+/* ── 批改进行中：两位评分员小人 + 思考流 手机端适配 ──
+   卡片是正文下方的流内卡片（#wb-review 最前，见 style.css .rv-stage-wrap），随页面滚动，
+   点「批改」后自动平滑滚到它。窄屏三位小人（含主审）并排会挤爆：收窄间距与气泡字号，
+   气泡允许换行、限高约 3 行（超出可滚动回看）。
+   底部一行在窄屏折成两行：阶段文案独占一行居中，模型名与计时并排在下。 */
 @media screen and (max-width: 640px),
        screen and (max-height: 500px) and (hover: none) and (pointer: coarse) {
-  .rv-stage { padding: 12px 10px; }
+  /* 卡片下外边距（滚到居中用的留白）沿用 style.css 的 max(14px, 28vh)，这里不覆盖 */
+  .rv-stage { padding: 10px 10px 8px; }
   .rv-stage-row { gap: 8px; }
   .rv-pawn { width: auto; flex: 1 1 0; min-width: 0; max-width: none; }
   .rv-pawn svg { width: 28px; height: 36px; }
   .rv-bubble { font-size: 11px; padding: 5px 7px; overflow-wrap: anywhere; }
+  .rv-bubble-text { max-height: 4.65em; }
   .rv-pawn-name { font-size: 10px; }
-  .rv-stage-label { font-size: 11.5px; }
+  .rv-stage-foot { font-size: 11.5px; gap: 4px 10px; }
+  .rv-stage-label { order: -1; flex: 1 0 100%; }
+  .rv-stage-time { flex: 0 0 auto; }
 }
