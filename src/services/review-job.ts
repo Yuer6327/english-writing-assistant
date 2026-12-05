@@ -695,7 +695,8 @@ export async function runReviewChain(env: Env, p: ReviewJobParams, prep: ReviewP
             // v0.2 P3：把本维要点摘要写进 job 行，前端批改中就能打进气泡（纯观测，
             // 写失败已在 appendReviewThought 内吞掉，绝不阻塞批改）。刻意 void 不 await：
             // 三发写并发落到 D1，await 会把写延迟串进评价阶段；观测信号晚一拍到
-            // 前端无感（轮询本就 3-8s 一拍）。
+            // 前端无感（轮询本就 3-8s 一拍）。合并是单条 SQL 原子操作（json_set），
+            // 三发并发互不覆盖——2026-12-05 线上实测旧的读-改-写版本只剩最后一维。
             void appendReviewThought(env, p.jobId, evalSpecs[i].dim, bubbleText(kept, j?.summary));
           } catch (err) {
             console.error(`[review] ${evalSpecs[i].dim} 维度评价解析失败（该维度无评价）:`,

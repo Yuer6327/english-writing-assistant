@@ -70,26 +70,38 @@ export interface ReviewThoughts {
 /** 单维要点摘要的长度上限（字符）。防 D1 行膨胀：三条合计 ≤ 约 1.2KB */
 const THOUGHT_MAX_LEN = 400;
 
+/** thoughts 里各维度的 JSON 路径（键名只在类型联合里，路径整体作为绑定参数，不拼进 SQL 文本） */
+const THOUGHT_PATH: Record<ThoughtDim, string> = {
+  content: '$.content', language: '$.language', organization: '$.organization',
+};
+
 /**
  * 写「评价要点」（v0.2.3）：让前端在批改中就能把评分员的观察打进气泡。
  * **纯观测、绝不阻塞批改**：与 setReviewStage 同策略——任何失败都吞掉只记日志，
  * 信号丢了只是退回「批改中气泡留白」的旧体验，绝不能因此让批改失败或变慢。
  *
- * 写入是**读-改-写**（先读已有 thoughts 再合并本维）：三发评价并行完成、各写一次，
- * 直接整列覆盖会丢掉先到的维度。并发窗口极窄（Promise.allSettled 同一事件循环内
- * 依次写），且丢失只影响动画不影响批改，故不加事务/行锁。
+ * 写入是**单条 SQL 原子合并**（json_set）：三发评价同一批返回，调用方在同一事件循环里
+ * 连发三次写入。任何「先读后写」的合并在这里都必然丢数据——三次读全都早于任何一次写，
+ * 后写的整列覆盖先写的，最后只剩一维（2026-12-05 线上实测：三发评价全部成功，
+ * thoughts 里却只有 organization）。单条语句由数据库串行执行，天然无竞态，
+ * 不需要事务或行锁，调用点也无需 await。
+ * - json_quote 必须加：json_set 把文本值当 JSON 解析，普通句子会报 malformed JSON；
+ * - 起点不是「合法的 JSON 对象」（NULL / 空串 / 脏数据 / 数组 / 标量）时从 '{}' 起算
+ *   （json_valid 必须写在 json_type 前面短路：json_type 遇到非法 JSON 会抛错）；
+ * - job 行不存在（已清扫/已删）→ 更新 0 行，无副作用。
  */
 export async function appendReviewThought(
   env: Env, id: string, dim: ThoughtDim, text: string,
 ): Promise<void> {
   try {
-    const row = await env.DB.prepare('SELECT thoughts FROM review_jobs WHERE id = ?')
-      .bind(id).first<{ thoughts: string | null }>();
-    if (!row) return;   // job 行不存在（已清扫/已删）：观测信号无意义，直接放弃
-    const prev = row.thoughts ? parseThoughts(row.thoughts) : {};
-    const next: ReviewThoughts = { ...prev, [dim]: text.slice(0, THOUGHT_MAX_LEN) };
-    await env.DB.prepare('UPDATE review_jobs SET thoughts = ?, updated_at = ? WHERE id = ?')
-      .bind(JSON.stringify(next), Date.now(), id).run();
+    await env.DB.prepare(
+      `UPDATE review_jobs
+          SET thoughts = json_set(
+                CASE WHEN json_valid(thoughts) AND json_type(thoughts) = 'object' THEN thoughts ELSE '{}' END,
+                ?, json_quote(?)),
+              updated_at = ?
+        WHERE id = ?`,
+    ).bind(THOUGHT_PATH[dim], text.slice(0, THOUGHT_MAX_LEN), Date.now(), id).run();
   } catch (err) {
     console.error(`[review-jobs] thoughts 写入失败（忽略，不影响批改）:`,
       err instanceof Error ? err.message : err);
